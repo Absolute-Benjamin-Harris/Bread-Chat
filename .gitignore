@@ -1,0 +1,56 @@
+# Learn more https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files
+
+# dependencies
+node_modules/
+
+# Expo
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+
+# Native
+.kotlin/
+*.orig.*
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+
+# Metro
+.metro-health-check*
+
+# debug
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+
+# macOS
+.DS_Store
+*.pem
+
+# local env files
+.env*.local
+
+# typescript
+*.tsbuildinfo
+
+# generated native folders
+/ios
+/android
+
+# Xcode archives / build output (e.g. deploy-testflight.sh writes build/BreadChat.xcarchive)
+/build/
+*.xcarchive
+
+# generated WebView crypto host bundle (10MB+, rebuild with `npm run build:webhost`)
+/src/cryptoHost/generatedHost.ts
+
+# Firebase Android config (per-project; keep out of the OSS repo)
+google-services.json
+
+# Internal release/governance planning docs — contain private infra details
+# (tailnet host, Apple Team ID); local working notes, never publish.
+/release-readiness.md
+/2026-07-30-bread-chat-release-oss-audit.md

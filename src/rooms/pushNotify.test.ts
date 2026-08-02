@@ -1,0 +1,83 @@
+import { extractPushIds, notificationFromDecryptResult } from './pushNotify';
+
+describe('extractPushIds', () => {
+  const ids = { roomId: '!room:s', eventId: '$evt' };
+
+  it('reads room_id/event_id from the top-level payload', () => {
+    expect(extractPushIds({ room_id: '!room:s', event_id: '$evt' })).toEqual(ids);
+  });
+
+  it('reads them from notification.data', () => {
+    expect(extractPushIds({ notification: { data: { room_id: '!room:s', event_id: '$evt' } } })).toEqual(ids);
+  });
+
+  it('reads them from an Android remoteMessage trigger', () => {
+    const data = { notification: { request: { trigger: { remoteMessage: { data: { room_id: '!room:s', event_id: '$evt' } } } } } };
+    expect(extractPushIds(data)).toEqual(ids);
+  });
+
+  it('accepts camelCase keys too', () => {
+    expect(extractPushIds({ roomId: '!room:s', eventId: '$evt' })).toEqual(ids);
+  });
+
+  it('returns roomId even when eventId is absent (latest-message fallback)', () => {
+    expect(extractPushIds({ room_id: '!room:s' })).toEqual({ roomId: '!room:s', eventId: undefined });
+  });
+
+  it('returns empty for a payload with no ids', () => {
+    expect(extractPushIds({ foo: 1 })).toEqual({});
+    expect(extractPushIds(null)).toEqual({});
+    expect(extractPushIds(undefined)).toEqual({});
+  });
+
+  it('ignores non-string ids', () => {
+    expect(extractPushIds({ room_id: 123 })).toEqual({});
+  });
+});
+
+describe('notificationFromDecryptResult', () => {
+  it('falls back to a generic notification when not decrypted', () => {
+    expect(notificationFromDecryptResult({ decrypted: false, roomId: '!r' })).toEqual({
+      title: 'Bread Chat',
+      body: 'New message',
+      mentioned: false,
+      roomId: '!r',
+      roomName: undefined,
+    });
+  });
+
+  it('falls back when decrypted but the body is empty', () => {
+    expect(notificationFromDecryptResult({ decrypted: true, body: '  ', senderName: 'Sam' }).body).toBe('New message');
+  });
+
+  it('a DM shows the sender as the title and the message as the body', () => {
+    expect(notificationFromDecryptResult({ decrypted: true, isDm: true, senderName: 'Sam', body: 'hi' })).toMatchObject({
+      title: 'Sam',
+      body: 'hi',
+      mentioned: false,
+    });
+  });
+
+  it('a group titles with the room name and prefixes the sender', () => {
+    expect(
+      notificationFromDecryptResult({ decrypted: true, isDm: false, roomName: 'Team', senderName: 'Sam', body: 'hi' }),
+    ).toMatchObject({ title: 'Team', body: 'Sam: hi' });
+  });
+
+  it('a mention keeps its "X mentioned you" title and mentioned flag', () => {
+    expect(
+      notificationFromDecryptResult({ decrypted: true, isDm: false, roomName: 'Team', senderName: 'Sam', body: 'yo', mentioned: true }),
+    ).toMatchObject({ title: 'Sam mentioned you', body: 'yo', mentioned: true });
+  });
+
+  it('falls back to the raw sender id when no display name resolved', () => {
+    expect(notificationFromDecryptResult({ decrypted: true, isDm: true, sender: '@sam:s', body: 'hi' }).title).toBe('@sam:s');
+  });
+
+  it('carries roomId/roomName through for tap-to-open', () => {
+    expect(notificationFromDecryptResult({ decrypted: true, isDm: false, roomName: 'Team', sender: '@s:s', body: 'x', roomId: '!r' })).toMatchObject({
+      roomId: '!r',
+      roomName: 'Team',
+    });
+  });
+});

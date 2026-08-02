@@ -1,0 +1,4 @@
+# Runs the unit suite after every commit and prints pass/fail.
+# Non-blocking by design (the commit already exists) — it validates, it doesn't gate.
+# To gate commits instead, move this command into .husky/pre-commit.
+npm test

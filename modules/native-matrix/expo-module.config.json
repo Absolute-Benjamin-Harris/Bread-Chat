@@ -1,0 +1,9 @@
+{
+  "platforms": ["apple", "android", "web"],
+  "apple": {
+    "modules": ["NativeMatrixModule"]
+  },
+  "android": {
+    "modules": ["expo.modules.nativematrix.NativeMatrixModule"]
+  }
+}

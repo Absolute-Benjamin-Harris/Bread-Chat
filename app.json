@@ -1,0 +1,108 @@
+{
+  "expo": {
+    "name": "Bread Chat",
+    "slug": "bread-chat",
+    "scheme": "breadchat",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "chat.bread.app",
+      "buildNumber": "25",
+      "entitlements": {
+        "aps-environment": "production",
+        "com.apple.security.application-groups": [
+          "group.chat.bread.app"
+        ],
+        "keychain-access-groups": [
+          "$(AppIdentifierPrefix)group.chat.bread.app"
+        ]
+      }
+    },
+    "android": {
+      "package": "chat.bread.app",
+      "googleServicesFile": "./google-services.json",
+      "adaptiveIcon": {
+        "backgroundColor": "#000000",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": true,
+      "intentFilters": [
+        {
+          "action": "SEND",
+          "category": [
+            "DEFAULT"
+          ],
+          "data": [
+            {
+              "mimeType": "text/plain"
+            },
+            {
+              "mimeType": "image/*"
+            }
+          ]
+        },
+        {
+          "action": "SEND_MULTIPLE",
+          "category": [
+            "DEFAULT"
+          ],
+          "data": [
+            {
+              "mimeType": "image/*"
+            }
+          ]
+        }
+      ]
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "@bacons/apple-targets",
+      "./plugins/withNativeMatrixCorePod",
+      "expo-secure-store",
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Bread Chat needs access to your photos so you can share them in chats.",
+          "savePhotosPermission": "Bread Chat saves photos you download from chats to your library."
+        }
+      ],
+      "expo-image",
+      "expo-video",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Bread Chat needs access to your photos so you can share them in chats.",
+          "cameraPermission": "Bread Chat needs access to your camera so you can take photos to share in chats."
+        }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Bread Chat needs access to your camera so you can take photos to share in chats.",
+          "microphonePermission": "Bread Chat needs access to your microphone so your videos have sound."
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "sounds": [
+            "./assets/message.wav",
+            "./assets/mention.wav"
+          ]
+        }
+      ],
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Bread Chat needs access to your microphone so you can record voice messages."
+        }
+      ]
+    ]
+  }
+}

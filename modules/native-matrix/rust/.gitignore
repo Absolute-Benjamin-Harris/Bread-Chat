@@ -1,0 +1,4 @@
+/target
+/generated
+/include
+# Cargo.lock IS committed — pins the matrix-sdk 0.18 dependency tree for reproducible native builds.

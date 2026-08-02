@@ -1,0 +1,19 @@
+[Unit]
+Description=Bread Chat FCM forwarder (Matrix Push Gateway -> FCM v1, Android)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Run as the same unprivileged user that owns the service-account key.
+User=sygnal
+Group=sygnal
+Environment=FCM_SERVICE_ACCOUNT_FILE=/opt/sygnal/certs/bread-chat-fcm.json
+Environment=FCM_FWD_HOST=127.0.0.1
+Environment=FCM_FWD_PORT=5001
+ExecStart=/opt/fcm-forwarder/venv/bin/python /opt/fcm-forwarder/forwarder.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

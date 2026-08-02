@@ -1,0 +1,358 @@
+// Cross-platform RPC dispatch.
+//
+// Historically the ~90-handler method→function routing lived in each platform's
+// glue (iOS `NativeMatrixModule.swift`). That meant every new shell (Android
+// Kotlin, desktop Tauri) had to re-implement the same param-parsing table. This
+// module moves that routing into the Rust core: one `call(method, params_json)`
+// entry point that parses the JSON params and forwards to the existing exported
+// handlers. Each platform shell now only has to:
+//   1. push the store path + store key + event sink into the core, and
+//   2. forward (method, paramsJson) to `call`,
+// plus the few genuinely platform-specific handlers that touch the OS keychain /
+// app-group container (login/register/restoreSession/logout/saveSessionForNSE/
+// appGroupStorePath stay in the platform layer).
+//
+// The wire contract (method names, param keys, result JSON) is a faithful port of
+// the Swift dispatch, so the RN `BridgeClient` and its tests are unchanged. See
+// src/crypto/NATIVE_CRYPTO_PLAN.md.
+
+use crate::CoreError;
+use serde_json::{json, Value};
+
+fn err(msg: String) -> CoreError {
+    CoreError::Failed { reason: msg }
+}
+
+/// Parse the params blob; a malformed/empty blob becomes an empty object so
+/// optional-only handlers still work (mirrors the Swift `?? [:]`).
+fn parse(params_json: &str) -> Value {
+    serde_json::from_str(params_json).unwrap_or_else(|_| Value::Object(Default::default()))
+}
+
+/// A required string param; missing/non-string ⇒ E_BADARGS-style error.
+fn req(p: &Value, key: &str, method: &str) -> Result<String, CoreError> {
+    p.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| err(format!("{method}: missing {key}")))
+}
+
+/// An optional string param (None when absent/null/non-string).
+fn opt(p: &Value, key: &str) -> Option<String> {
+    p.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// An optional string param with a default.
+fn or(p: &Value, key: &str, default: &str) -> String {
+    opt(p, key).unwrap_or_else(|| default.to_string())
+}
+
+fn req_bool(p: &Value, key: &str, method: &str) -> Result<bool, CoreError> {
+    p.get(key)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| err(format!("{method}: missing {key}")))
+}
+
+fn int_or(p: &Value, key: &str, default: i64) -> i64 {
+    p.get(key).and_then(Value::as_i64).unwrap_or(default)
+}
+
+/// An array param re-serialised to a JSON string (userIds / roster / subgroups),
+/// defaulting to `[]` when absent — the shape the underlying handlers expect.
+fn arr_json(p: &Value, key: &str) -> String {
+    match p.get(key) {
+        Some(v) if !v.is_null() => v.to_string(),
+        _ => "[]".to_string(),
+    }
+}
+
+/// The single cross-platform RPC entry point. Returns a JSON-encoded result
+/// (`""`-free — every branch returns a JSON object/array/string), or a CoreError
+/// the shell surfaces as a rejected promise.
+///
+/// NOTE: the auth/session-establishment methods that must also touch the OS
+/// keychain (`login`, `register`, `restoreSession`, `logout`) and the pure
+/// platform helpers (`saveSessionForNSE`, `appGroupStorePath`) are intentionally
+/// NOT handled here — the platform shell keeps those. Everything else routes here.
+#[uniffi::export]
+pub fn rpc_call(method: String, params_json: String) -> Result<String, CoreError> {
+    let m = method.as_str();
+    let p = parse(&params_json);
+
+    match m {
+        // --- liveness / linkage -------------------------------------------------
+        "ping" => Ok(r#"{"pong":true}"#.to_string()),
+        "rustPing" => Ok(crate::sdk_ping()),
+        "coreVersion" => Ok(json!({ "version": crate::core_version() }).to_string()),
+        "matrixSdkLinked" => Ok(crate::matrix_sdk_linked()),
+
+        // --- session lifecycle (store path arrives in params from JS) -----------
+        "startSession" => {
+            crate::start_session(
+                req(&p, "baseUrl", m)?,
+                req(&p, "userId", m)?,
+                req(&p, "deviceId", m)?,
+                req(&p, "accessToken", m)?,
+                req(&p, "storePath", m)?,
+            )?;
+            Ok(r#"{"started":true}"#.to_string())
+        }
+        "resumeSession" => {
+            crate::resume_session(
+                req(&p, "baseUrl", m)?,
+                req(&p, "userId", m)?,
+                req(&p, "deviceId", m)?,
+                req(&p, "accessToken", m)?,
+                req(&p, "storePath", m)?,
+            )?;
+            Ok(r#"{"resumed":true}"#.to_string())
+        }
+        "stopSession" => {
+            crate::stop_session();
+            Ok(r#"{"stopped":true}"#.to_string())
+        }
+        "nativeLogin" => crate::native_login(
+            req(&p, "baseUrl", m)?,
+            req(&p, "username", m)?,
+            req(&p, "password", m)?,
+            req(&p, "storePath", m)?,
+        ),
+        "restoreAndListRooms" => crate::restore_and_list_rooms(
+            req(&p, "baseUrl", m)?,
+            req(&p, "userId", m)?,
+            req(&p, "deviceId", m)?,
+            req(&p, "accessToken", m)?,
+            req(&p, "storePath", m)?,
+        ),
+
+        // --- crypto / backup ----------------------------------------------------
+        "bootstrapSecureBackup" => {
+            crate::bootstrap_with_pin(req(&p, "pin", m)?, req(&p, "password", m)?)
+        }
+        "changePassword" => crate::native_change_password(
+            req(&p, "currentPassword", m)?,
+            req(&p, "newPassword", m)?,
+        ),
+        "getCryptoStatus" => crate::get_crypto_status(),
+        "unlockLive" | "unlockWithPin" => crate::unlock_live(req(&p, "pin", m)?),
+        "unlockAndDecryptLatest" => crate::unlock_and_decrypt_latest(
+            req(&p, "baseUrl", m)?,
+            req(&p, "userId", m)?,
+            req(&p, "deviceId", m)?,
+            req(&p, "accessToken", m)?,
+            req(&p, "storePath", m)?,
+            req(&p, "pin", m)?,
+            or(&p, "roomId", ""),
+        ),
+        "decryptEvent" => crate::decrypt_event(
+            req(&p, "baseUrl", m)?,
+            req(&p, "userId", m)?,
+            req(&p, "deviceId", m)?,
+            req(&p, "accessToken", m)?,
+            req(&p, "storePath", m)?,
+            or(&p, "roomId", ""),
+            or(&p, "eventId", ""),
+        ),
+
+        // --- rooms list ---------------------------------------------------------
+        "getRooms" => crate::get_rooms(),
+
+        // --- timeline -----------------------------------------------------------
+        "openTimeline" => {
+            crate::open_timeline(req(&p, "roomId", m)?, int_or(&p, "limit", 50) as u32)
+        }
+        "openTimelineAt" => crate::open_timeline_at(
+            req(&p, "roomId", m)?,
+            or(&p, "eventId", ""),
+            int_or(&p, "limit", 50) as u32,
+        ),
+        "refreshTimeline" => {
+            crate::refresh_timeline(req(&p, "roomId", m)?, int_or(&p, "limit", 50) as u32)
+        }
+        "paginateTimeline" => crate::paginate_timeline(
+            req(&p, "roomId", m)?,
+            or(&p, "dir", "b"),
+            int_or(&p, "limit", 50) as u32,
+        ),
+
+        // --- sending ------------------------------------------------------------
+        "sendMessage" => {
+            let body = opt(&p, "text")
+                .or_else(|| opt(&p, "body"))
+                .ok_or_else(|| err(format!("{m}: missing text/body")))?;
+            // Intentional @-mentions (m.mentions): forward the RN-sent object as JSON.
+            let mentions_json = p
+                .get("mentions")
+                .filter(|v| !v.is_null())
+                .map(|v| v.to_string());
+            crate::send_message(
+                req(&p, "roomId", m)?,
+                body,
+                opt(&p, "replyToEventId"),
+                opt(&p, "emojiSize"),
+                mentions_json,
+            )
+        }
+        "sendImage" | "sendVideo" | "sendAudio" => {
+            let fallback = match m {
+                "sendVideo" => "video.mp4",
+                "sendAudio" => "voice.m4a",
+                _ => "image.jpg",
+            };
+            crate::send_media(
+                req(&p, "roomId", m)?,
+                req(&p, "base64", m)?,
+                req(&p, "mimetype", m)?,
+                or(&p, "filename", fallback),
+                // Video poster (sendVideo); images/audio send none.
+                or(&p, "thumbBase64", ""),
+                or(&p, "thumbMimetype", "image/jpeg"),
+                int_or(&p, "thumbWidth", 0) as u32,
+                int_or(&p, "thumbHeight", 0) as u32,
+            )
+        }
+        "sendImageReaction" => crate::send_image_reaction(
+            req(&p, "roomId", m)?,
+            req(&p, "eventId", m)?,
+            req(&p, "base64", m)?,
+            or(&p, "mimetype", "image/jpeg"),
+        ),
+
+        // --- message actions ----------------------------------------------------
+        "toggleReaction" => crate::toggle_reaction(
+            req(&p, "roomId", m)?,
+            req(&p, "eventId", m)?,
+            req(&p, "key", m)?,
+        ),
+        "editMessage" => crate::edit_message(
+            req(&p, "roomId", m)?,
+            req(&p, "eventId", m)?,
+            req(&p, "text", m)?,
+        ),
+        "bumpMessage" => crate::bump_message(req(&p, "roomId", m)?, req(&p, "eventId", m)?),
+        "removeMessage" => crate::remove_message(req(&p, "roomId", m)?, req(&p, "eventId", m)?),
+        // No persistent failed local echo in the native path ⇒ resend/cancel are no-ops.
+        "resendMessage" | "cancelMessage" => Ok(r#"{"ok":true}"#.to_string()),
+
+        // --- read / pin / mute / typing ----------------------------------------
+        "markRoomRead" => crate::mark_room_read(req(&p, "roomId", m)?),
+        "setRoomPinned" => {
+            crate::set_room_pinned(req(&p, "roomId", m)?, req_bool(&p, "pinned", m)?)
+        }
+        "setRoomMuted" => crate::set_room_muted(req(&p, "roomId", m)?, req_bool(&p, "muted", m)?),
+        "sendTyping" => crate::send_typing(req(&p, "roomId", m)?, req_bool(&p, "typing", m)?),
+        "getTyping" => crate::get_typing(or(&p, "roomId", "")),
+
+        // --- room state events (content built here, sent generically) -----------
+        "setChatTheme" | "setChatBackground" | "setQuickReaction" | "renameRoom" => {
+            let room_id = req(&p, "roomId", m)?;
+            let (event_type, content) = match m {
+                "setChatTheme" => (
+                    "app.breadchat.theme",
+                    json!({ "color": or(&p, "color", "") }),
+                ),
+                "setChatBackground" => (
+                    "app.breadchat.background",
+                    json!({ "background": or(&p, "background", "") }),
+                ),
+                "setQuickReaction" => (
+                    "app.breadchat.quick_reaction",
+                    json!({ "emoji": or(&p, "emoji", "") }),
+                ),
+                _ => ("m.room.name", json!({ "name": or(&p, "name", "") })),
+            };
+            crate::send_state_event(room_id, event_type.to_string(), String::new(), content.to_string())
+        }
+        "setSubgroups" => {
+            let room_id = req(&p, "roomId", m)?;
+            let subgroups = p.get("subgroups").cloned().unwrap_or_else(|| Value::Array(vec![]));
+            let content = json!({ "subgroups": subgroups }).to_string();
+            crate::send_state_event(
+                room_id,
+                "app.breadchat.subgroups".to_string(),
+                String::new(),
+                content,
+            )
+        }
+
+        // --- avatars / backgrounds ----------------------------------------------
+        "setRoomAvatar" => crate::set_room_avatar(
+            req(&p, "roomId", m)?,
+            or(&p, "base64", ""),
+            or(&p, "mimetype", "image/jpeg"),
+        ),
+        "setChatBackgroundImage" => crate::set_chat_background_image(
+            req(&p, "roomId", m)?,
+            req(&p, "base64", m)?,
+            or(&p, "mimetype", "image/jpeg"),
+        ),
+        "getMyAvatar" => crate::get_my_avatar(),
+        "setAvatar" => crate::set_avatar(or(&p, "base64", ""), or(&p, "mimetype", "image/jpeg")),
+
+        // --- media resolution ---------------------------------------------------
+        "resolveMedia" => crate::resolve_media(req(&p, "roomId", m)?, req(&p, "eventId", m)?),
+        "resolveThumbnail" => crate::resolve_thumbnail(req(&p, "roomId", m)?, req(&p, "eventId", m)?),
+        "resolveVideo" => crate::resolve_video(req(&p, "roomId", m)?, req(&p, "eventId", m)?),
+        "resolveAudio" => crate::resolve_audio(req(&p, "roomId", m)?, req(&p, "eventId", m)?),
+        // Both resolve a PLAIN mxc (reaction key / profile avatar) to a data URI.
+        "resolveReactionImage" | "resolveAvatar" => {
+            let mxc = opt(&p, "url").or_else(|| opt(&p, "mxc")).unwrap_or_default();
+            crate::resolve_plain(mxc)
+        }
+        "uploadLimit" => crate::upload_limit(),
+
+        // --- search / media grid ------------------------------------------------
+        "searchMessages" => crate::search_messages(req(&p, "roomId", m)?, or(&p, "query", "")),
+        "listRoomMedia" => crate::list_room_media(req(&p, "roomId", m)?),
+        "paginateRoomMedia" => crate::paginate_room_media(req(&p, "roomId", m)?),
+
+        // --- meteor -------------------------------------------------------------
+        "setMeteorMessage" => crate::set_meteor_message(
+            req(&p, "roomId", m)?,
+            req(&p, "base64", m)?,
+            or(&p, "mimetype", "image/jpeg"),
+            int_or(&p, "width", 0) as i32,
+            int_or(&p, "height", 0) as i32,
+            int_or(&p, "expiresAt", 0),
+        ),
+        "listMeteorMessages" => crate::list_meteor_messages(req(&p, "roomId", m)?),
+        "resolveMeteorMessage" => {
+            crate::resolve_meteor_message(req(&p, "roomId", m)?, req(&p, "userId", m)?)
+        }
+        "clearMeteorMessage" => crate::clear_meteor_message(req(&p, "roomId", m)?),
+
+        // --- push ---------------------------------------------------------------
+        "setPushGateway" => crate::set_push_gateway(
+            req(&p, "pushkey", m)?,
+            req(&p, "appId", m)?,
+            req(&p, "url", m)?,
+            or(&p, "sound", ""),
+            or(&p, "platform", "ios"),
+        ),
+
+        // --- members / membership ----------------------------------------------
+        "setNickname" => crate::set_nickname(
+            req(&p, "roomId", m)?,
+            req(&p, "userId", m)?,
+            or(&p, "name", ""),
+        ),
+        "getRoomMembers" => crate::get_room_members(req(&p, "roomId", m)?),
+        "inviteToRoom" => crate::invite_to_room(req(&p, "roomId", m)?, arr_json(&p, "userIds")),
+        "kickFromRoom" => crate::kick_from_room(req(&p, "roomId", m)?, req(&p, "userId", m)?),
+        "joinRoom" => crate::join_room(req(&p, "roomId", m)?),
+        "leaveRoom" => crate::leave_room(req(&p, "roomId", m)?),
+        "deleteRoom" => crate::delete_room(req(&p, "roomId", m)?),
+
+        // --- chat creation / directory -----------------------------------------
+        "startDirectMessage" => crate::start_direct_message(req(&p, "userId", m)?),
+        "startGroupChat" => {
+            crate::start_group_chat(arr_json(&p, "userIds"), or(&p, "name", ""))
+        }
+        "listUsers" => crate::list_users(or(&p, "term", ""), arr_json(&p, "roster")),
+        "getProfile" => crate::get_profile(req(&p, "userId", m)?),
+
+        _ => Err(err(format!(
+            "call: method '{m}' is not handled by the Rust dispatcher"
+        ))),
+    }
+}

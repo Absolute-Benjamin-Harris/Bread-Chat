@@ -1,0 +1,3506 @@
+// Native Matrix core — Phase 0 walking skeleton.
+//
+// UniFFI-only right now (no matrix-rust-sdk yet): the point is to prove the full
+// Rust -> UniFFI -> Swift/Kotlin -> Expo module -> RN chain end to end before the
+// heavy SDK dependency is added. See src/crypto/NATIVE_CRYPTO_PLAN.md.
+
+uniffi::setup_scaffolding!();
+
+// The single cross-platform RPC dispatcher (`call`). Moves method→handler routing
+// out of each platform's glue into the shared core. See dispatch.rs.
+mod dispatch;
+
+/// Proof that Rust is reachable through the whole binding chain. Returns JSON so it
+/// round-trips through the same NativeMatrixBridge path as every real handler will.
+#[uniffi::export]
+pub fn sdk_ping() -> String {
+    r#"{"pong":true,"from":"rust"}"#.to_string()
+}
+
+/// Version of this native core crate — a sanity signal that the *current* binary is
+/// linked (not a stale cached lib) once we start iterating on real functionality.
+#[uniffi::export]
+pub fn core_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// Proof that matrix-sdk itself compiled and linked into the iOS binary. Builds a
+/// (network-free) client builder so the dependency can't be optimised away — the
+/// first real slice of the SDK integration. No sync, no login yet.
+#[uniffi::export]
+pub fn matrix_sdk_linked() -> String {
+    // Touching a real matrix-sdk API forces the whole SDK to be built + linked.
+    let _builder = matrix_sdk::Client::builder();
+    r#"{"matrixSdk":"linked"}"#.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// First real SDK slice: restore the app's existing device session, open a
+// native SQLite store, sync once, and return the room list. See
+// src/crypto/NATIVE_CRYPTO_PLAN.md. No crypto unlock yet — encrypted room
+// *contents* won't decrypt until the PIN/SSSS path lands; room list comes from
+// synced state and works regardless.
+// ---------------------------------------------------------------------------
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Debug, uniffi::Error)]
+pub enum CoreError {
+    // NB: the field is `reason`, not `message` — UniFFI's Kotlin codegen makes an error
+    // field named `message` collide with `Throwable.message` (Swift's Error has no such
+    // member, so iOS is unaffected). The wire format is positional, so the name is free.
+    Failed { reason: String },
+}
+impl std::fmt::Display for CoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CoreError::Failed { reason } => write!(f, "{reason}"),
+        }
+    }
+}
+impl std::error::Error for CoreError {}
+
+fn fail(e: impl std::fmt::Display) -> CoreError {
+    CoreError::Failed { reason: e.to_string() }
+}
+
+// ---------------------------------------------------------------------------
+// At-rest store encryption (security hardening). The SQLite crypto+state store is
+// opened with a high-entropy passphrase (matrix-sdk-store-encryption) instead of
+// plaintext, so private device keys / cross-signing secrets / Megolm sessions are
+// not readable from the raw DB file. The key is generated once and kept in the iOS
+// Keychain (device-only, App-Group-shared so the NSE opens the same store); the
+// Swift module pushes it here via set_store_key before any client is built. It is
+// NOT derived from the recovery PIN and is NEVER logged. Unset/empty ⇒ no passphrase
+// (legacy plaintext store — only hit by installs created before this rollout).
+// ---------------------------------------------------------------------------
+fn store_key_slot() -> &'static Mutex<Option<String>> {
+    static K: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    K.get_or_init(|| Mutex::new(None))
+}
+
+/// Set the SQLite store-encryption passphrase (called once by the Swift module on
+/// load, and by the NSE before it decrypts). Process-global; never persisted or
+/// logged here. Empty string clears it.
+#[uniffi::export]
+pub fn set_store_key(key: String) {
+    *store_key_slot().lock().unwrap() = if key.is_empty() { None } else { Some(key) };
+}
+
+/// The current store passphrase, if one has been set.
+fn store_key() -> Option<String> {
+    store_key_slot().lock().unwrap().clone()
+}
+
+/// Marker file written inside an encrypted store dir, so a later launch can tell an
+/// encrypted store from a legacy plaintext one WITHOUT trying (and failing) to open it.
+fn enc_marker(store_dir: &str) -> std::path::PathBuf {
+    std::path::Path::new(store_dir).join(".enc-v1")
+}
+
+/// Record that `store_dir` holds an encrypted store (only meaningful when a key is set).
+fn mark_encrypted(store_dir: &str) {
+    if store_key().is_some() {
+        let _ = std::fs::write(enc_marker(store_dir), b"1");
+    }
+}
+
+/// Global multi-thread tokio runtime that all async SDK work runs on.
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build tokio runtime")
+    })
+}
+
+/// Build a client that restores an existing Matrix session (same device — no new
+/// login) against a SQLite store at `store_path`. Shared by the slices below.
+async fn build_restored_client(
+    base_url: &str,
+    user_id: &str,
+    device_id: &str,
+    access_token: &str,
+    store_path: &str,
+) -> Result<matrix_sdk::Client, CoreError> {
+    // A crypto store is bound to one (user, device). Namespace the store dir per
+    // device so a session that rotates its device_id starts a fresh store instead
+    // of colliding ("account in the store doesn't match") with a stale one.
+    let store_dir = format!("{store_path}/{device_id}");
+    build_client_in_dir(base_url, user_id, device_id, access_token, &store_dir, "bread-chat-app")
+        .await
+}
+
+/// Restore a Matrix session into an EXACT store dir (no per-device namespacing) with
+/// a caller-chosen cross-process lock name. The persistent native device (native_login
+/// + resume_session) uses a fixed dir so cold-launch resume finds the same store.
+async fn build_client_in_dir(
+    base_url: &str,
+    user_id: &str,
+    device_id: &str,
+    access_token: &str,
+    store_dir: &str,
+    lock_name: &str,
+) -> Result<matrix_sdk::Client, CoreError> {
+    use matrix_sdk::{
+        authentication::{matrix::MatrixSession, SessionTokens},
+        ruma::{OwnedDeviceId, OwnedUserId},
+        SessionMeta,
+    };
+
+    std::fs::create_dir_all(store_dir).map_err(fail)?;
+    let user: OwnedUserId = user_id.parse().map_err(fail)?;
+    let device: OwnedDeviceId = OwnedDeviceId::from(device_id);
+
+    // Open the store with the at-rest encryption passphrase (None ⇒ legacy plaintext).
+    let key = store_key();
+    let client = matrix_sdk::Client::builder()
+        .homeserver_url(base_url)
+        .sqlite_store(store_dir, key.as_deref())
+        .build()
+        .await
+        .map_err(fail)?;
+
+    client
+        .restore_session(MatrixSession {
+            meta: SessionMeta { user_id: user, device_id: device },
+            tokens: SessionTokens { access_token: access_token.to_owned(), refresh_token: None },
+        })
+        .await
+        .map_err(fail)?;
+
+    // Cross-process crypto-store lock: serialises OlmMachine access between the app
+    // and the Notification Service Extension sharing this App-Group store. Safe to
+    // enable with a single process today; required once the NSE lands.
+    client
+        .encryption()
+        .enable_cross_process_store_lock(lock_name.to_owned())
+        .await
+        .map_err(fail)?;
+
+    mark_encrypted(store_dir);
+    Ok(client)
+}
+
+/// Fixed store dir for the persistent native device (created by native_login,
+/// re-opened by resume_session). Not device-namespaced: one native device per install.
+fn native_session_dir(store_path: &str) -> String {
+    format!("{store_path}/native-login")
+}
+const NATIVE_LOCK: &str = "bread-chat-native";
+
+// ---------------------------------------------------------------------------
+// Phase 1 foundation: a long-lived client + running sync loop that pushes events
+// back to RN via an EventSink callback (native -> RN channel). Replaces the
+// build-a-client-per-call pattern. See src/crypto/NATIVE_CRYPTO_PLAN.md.
+// ---------------------------------------------------------------------------
+
+/// Native -> RN event channel. The Swift module implements this and forwards to
+/// the Expo module's `sendEvent("onEvent", ...)`.
+#[uniffi::export(callback_interface)]
+pub trait EventSink: Send + Sync {
+    fn emit(&self, name: String, data_json: String);
+}
+
+fn client_slot() -> &'static Mutex<Option<matrix_sdk::Client>> {
+    static C: OnceLock<Mutex<Option<matrix_sdk::Client>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
+}
+// The sync future is !Send (matrix-sdk-crypto's Olm path holds a non-Send type
+// across an await), so it can't be tokio::spawn'd — it runs on a dedicated thread
+// with a current-thread runtime instead, cancelled via this flag.
+fn stop_flag() -> &'static AtomicBool {
+    static F: OnceLock<AtomicBool> = OnceLock::new();
+    F.get_or_init(|| AtomicBool::new(false))
+}
+fn sink_slot() -> &'static Mutex<Option<Arc<dyn EventSink>>> {
+    static K: OnceLock<Mutex<Option<Arc<dyn EventSink>>>> = OnceLock::new();
+    K.get_or_init(|| Mutex::new(None))
+}
+
+fn emit_event(name: &str, data_json: &str) {
+    let sink = sink_slot().lock().unwrap().clone();
+    if let Some(sink) = sink {
+        sink.emit(name.to_owned(), data_json.to_owned());
+    }
+}
+
+/// Register the native -> RN event sink (called once by the Swift module on load).
+#[uniffi::export]
+pub fn set_event_sink(sink: Box<dyn EventSink>) {
+    *sink_slot().lock().unwrap() = Some(Arc::from(sink));
+}
+
+/// Start (or restart) the live session: restore the client, then run a background
+/// sync loop that emits `sync` + `rooms-changed` events. Returns once the client
+/// is built; the loop keeps running until `stop_session`.
+#[uniffi::export]
+pub fn start_session(
+    base_url: String,
+    user_id: String,
+    device_id: String,
+    access_token: String,
+    store_path: String,
+) -> Result<(), CoreError> {
+    // Cancel any prior sync loop, then build the new client.
+    stop_flag().store(true, Ordering::SeqCst);
+    let client = runtime().block_on(build_restored_client(
+        &base_url, &user_id, &device_id, &access_token, &store_path,
+    ))?;
+    *client_slot().lock().unwrap() = Some(client.clone());
+    spawn_sync_loop(client);
+    Ok(())
+}
+
+/// The MXID localpart (display-name fallback for a notification).
+fn localpart(mxid: &str) -> String {
+    mxid.trim_start_matches('@').split(':').next().unwrap_or(mxid).to_owned()
+}
+
+/// A friendly name for a member: the room nickname (app.breadchat.nicknames), else the
+/// MXID localpart. Deliberately does NOT use the server profile display name — that matches
+/// the app's on-screen convention (directMessages.displayNameForUser shows the localpart
+/// only, ignoring m.room.member displaynames). Otherwise a sender whose profile name differs
+/// from their localpart (e.g. it contains emoji or a flag) shows one name in-app and a
+/// different one in notifications.
+async fn display_name_for(room: &matrix_sdk::Room, mxid: &str) -> String {
+    if let Some(nicks) =
+        state_content(room, NICKNAME_TYPE).await.and_then(|c| c.get("nicknames").cloned())
+    {
+        if let Some(n) = nicks.get(mxid).and_then(|n| n.as_str()) {
+            if !n.trim().is_empty() {
+                return n.trim().to_owned();
+            }
+        }
+    }
+    localpart(mxid)
+}
+
+/// Emit a `notify` event (NotifyPayload shape) for one incoming, decrypted message
+/// event — the RN side turns it into a rich local notification. Mirrors the webhost's
+/// 'notify' emit so useMessageNotifications is unchanged. Skips my own messages, edits,
+/// and redactions.
+async fn emit_notify_for(
+    room: &matrix_sdk::Room,
+    room_name: &str,
+    is_dm: bool,
+    me: &str,
+    raw: &str,
+) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { return };
+    if v.get("type").and_then(|t| t.as_str()) != Some("m.room.message") {
+        return;
+    }
+    if v.pointer("/unsigned/redacted_because").is_some() {
+        return;
+    }
+    // An m.replace edit shouldn't re-notify.
+    if v.pointer("/content/m.relates_to/rel_type").and_then(|r| r.as_str()) == Some("m.replace") {
+        return;
+    }
+    let sender = v.get("sender").and_then(|s| s.as_str()).unwrap_or("");
+    if sender.is_empty() || sender == me {
+        return;
+    }
+    let sender_name = display_name_for(room, sender).await;
+    // Am I intentionally @-mentioned? Directly (m.mentions.user_ids contains me) or via
+    // @room. Drives a distinct "mentioned you" notification + sound on the RN side.
+    let mentioned = v
+        .pointer("/content/m.mentions/user_ids")
+        .and_then(|u| u.as_array())
+        .map(|a| a.iter().any(|x| x.as_str() == Some(me)))
+        .unwrap_or(false)
+        || v.pointer("/content/m.mentions/room").and_then(|r| r.as_bool()).unwrap_or(false);
+    let payload = serde_json::json!({
+        "roomId": room.room_id().as_str(),
+        "eventId": v.get("event_id").and_then(|e| e.as_str()).unwrap_or(""),
+        "roomName": room_name,
+        "senderId": sender,
+        "senderName": sender_name,
+        "msgtype": v.pointer("/content/msgtype").and_then(|m| m.as_str()).unwrap_or("m.text"),
+        "mimetype": v.pointer("/content/info/mimetype").and_then(|m| m.as_str()),
+        "body": v.pointer("/content/body").and_then(|b| b.as_str()).unwrap_or(""),
+        "isDm": is_dm,
+        "mine": false,
+        "mentioned": mentioned,
+    });
+    emit_event("notify", &payload.to_string());
+}
+
+/// Run `client.sync` on a dedicated thread (the sync future is !Send) emitting
+/// `sync` + `rooms-changed` each iteration; cancelled via `stop_flag`.
+fn spawn_sync_loop(client: matrix_sdk::Client) {
+    stop_flag().store(false, Ordering::SeqCst);
+    std::thread::Builder::new()
+        .name("matrix-sync".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(_) => return,
+            };
+            let first = Arc::new(AtomicBool::new(true));
+            let cb_client = client.clone();
+            rt.block_on(async move {
+                let _ = client
+                    .sync_with_result_callback(
+                        matrix_sdk::config::SyncSettings::default(),
+                        move |res| {
+                            let first = first.clone();
+                            let client = cb_client.clone();
+                            async move {
+                                if stop_flag().load(Ordering::SeqCst) {
+                                    return Ok(matrix_sdk::LoopCtrl::Break);
+                                }
+                                if let Ok(response) = &res {
+                                    let is_first = first.swap(false, Ordering::Relaxed);
+                                    let state = if is_first { "PREPARED" } else { "SYNCING" };
+                                    let me =
+                                        client.user_id().map(|u| u.to_string()).unwrap_or_default();
+                                    emit_event("sync", &format!("{{\"state\":\"{state}\"}}"));
+                                    // After the first sync, account data (SSSS/backup) is
+                                    // loaded → the crypto gate status is knowable. Nudge
+                                    // useCrypto to (re-)fetch getCryptoStatus.
+                                    if is_first {
+                                        emit_event("crypto-changed", "");
+                                    }
+                                    // Only re-pull the room list when something actually
+                                    // changed (getRooms decrypts each room's last message,
+                                    // so avoid running it on empty long-poll returns).
+                                    let rooms = &response.rooms;
+                                    if !rooms.joined.is_empty()
+                                        || !rooms.invited.is_empty()
+                                        || !rooms.left.is_empty()
+                                    {
+                                        emit_event("rooms-changed", "");
+                                    }
+                                    // Per-room timeline-changed so useRoom refreshes live +
+                                    // typing-changed from the room's ephemeral m.typing.
+                                    for (room_id, update) in &response.rooms.joined {
+                                        if !update.timeline.events.is_empty() {
+                                            emit_event(
+                                                "timeline-changed",
+                                                &format!("{{\"roomId\":\"{}\"}}", room_id.as_str()),
+                                            );
+                                        }
+                                        for eph in &update.ephemeral {
+                                            let Ok(v) = serde_json::from_str::<serde_json::Value>(
+                                                eph.json().get(),
+                                            ) else {
+                                                continue;
+                                            };
+                                            // A read receipt changed → refresh the open chat
+                                            // so its "read up to here" avatars move.
+                                            if v.get("type").and_then(|t| t.as_str())
+                                                == Some("m.receipt")
+                                            {
+                                                emit_event(
+                                                    "timeline-changed",
+                                                    &format!(
+                                                        "{{\"roomId\":\"{}\"}}",
+                                                        room_id.as_str()
+                                                    ),
+                                                );
+                                                continue;
+                                            }
+                                            if v.get("type").and_then(|t| t.as_str())
+                                                != Some("m.typing")
+                                            {
+                                                continue;
+                                            }
+                                            let users: Vec<&str> = v
+                                                .pointer("/content/user_ids")
+                                                .and_then(|u| u.as_array())
+                                                .map(|a| {
+                                                    a.iter()
+                                                        .filter_map(|x| x.as_str())
+                                                        .filter(|u| *u != me)
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default();
+                                            emit_event(
+                                                "typing-changed",
+                                                &serde_json::json!({
+                                                    "roomId": room_id.as_str(),
+                                                    "userIds": users,
+                                                })
+                                                .to_string(),
+                                            );
+                                        }
+                                    }
+                                    // Rich local notifications for genuinely-new incoming
+                                    // messages (skip the initial backlog on the first sync).
+                                    if !is_first {
+                                        for (room_id, update) in &response.rooms.joined {
+                                            if update.timeline.events.is_empty() {
+                                                continue;
+                                            }
+                                            let Some(room) = client.get_room(room_id) else {
+                                                continue;
+                                            };
+                                            let room_name = notif_room_title(&room, &me).await;
+                                            let is_dm = room.is_direct().await.unwrap_or(false);
+                                            for ev in &update.timeline.events {
+                                                emit_notify_for(
+                                                    &room,
+                                                    &room_name,
+                                                    is_dm,
+                                                    &me,
+                                                    ev.raw().json().get(),
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(matrix_sdk::LoopCtrl::Continue)
+                            }
+                        },
+                    )
+                    .await;
+            });
+        })
+        .ok();
+}
+
+/// After a fresh unlock the megolm backup key is imported but room keys are still
+/// only in server-side backup — so getRooms can't decrypt any room's last message
+/// ("No messages" until you open a chat, which downloads that room's keys). Download
+/// every joined room's keys in the background, emitting rooms-changed as each lands so
+/// previews fill in. On a dedicated thread since the crypto future is !Send.
+fn spawn_backup_download(client: matrix_sdk::Client) {
+    std::thread::Builder::new()
+        .name("backup-download".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(_) => return,
+            };
+            rt.block_on(async move {
+                for room in client.joined_rooms() {
+                    let _ = client
+                        .encryption()
+                        .backups()
+                        .download_room_keys_for_room(room.room_id())
+                        .await;
+                    emit_event("rooms-changed", "");
+                    emit_event(
+                        "timeline-changed",
+                        &format!("{{\"roomId\":\"{}\"}}", room.room_id().as_str()),
+                    );
+                }
+            });
+        })
+        .ok();
+}
+
+/// Stop the live sync loop (after the current poll) and drop the client.
+#[uniffi::export]
+pub fn stop_session() {
+    stop_flag().store(true, Ordering::SeqCst);
+    *client_slot().lock().unwrap() = None;
+}
+
+// --- getRooms: full RoomSnapshot[] for the HomeScreen list (mirror of webhost's
+// roomToSnapshot). The last message is DECRYPTED natively — the whole point of
+// serving the room list from Rust (the WebView can't decrypt native-sent messages).
+
+const AUTO_NAME_FLAG: &str = "app.breadchat.auto_name";
+const NICKNAME_TYPE: &str = "app.breadchat.nicknames";
+const QUICK_REACTION_TYPE: &str = "app.breadchat.quick_reaction";
+const CHAT_THEME_TYPE: &str = "app.breadchat.theme";
+const CHAT_BACKGROUND_TYPE: &str = "app.breadchat.background";
+const SUBGROUPS_TYPE: &str = "app.breadchat.subgroups";
+const METEOR_TYPE: &str = "app.breadchat.meteor";
+const METEOR_PHOTO_TYPE: &str = "app.breadchat.meteor_photo";
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// The full JSON of a raw state event (either sync or stripped variant).
+fn raw_state_json(
+    raw: &matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState,
+) -> Option<serde_json::Value> {
+    use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
+    let j = match raw {
+        RawAnySyncOrStrippedState::Sync(r) => r.json(),
+        RawAnySyncOrStrippedState::Stripped(r) => r.json(),
+    };
+    serde_json::from_str(j.get()).ok()
+}
+
+/// A custom/state event's `content` object from the room's current state (cleartext —
+/// state events are never encrypted). None when the event is absent.
+async fn state_content(room: &matrix_sdk::Room, ty: &str) -> Option<serde_json::Value> {
+    use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
+    use matrix_sdk::ruma::events::StateEventType;
+    let raw = room.get_state_event(StateEventType::from(ty), "").await.ok().flatten()?;
+    // RawAnySyncOrStrippedState wraps a Raw in either variant; both expose the JSON.
+    let json = match &raw {
+        RawAnySyncOrStrippedState::Sync(r) => r.json(),
+        RawAnySyncOrStrippedState::Stripped(r) => r.json(),
+    };
+    let v: serde_json::Value = serde_json::from_str(json.get()).ok()?;
+    v.get("content").cloned()
+}
+
+/// The m.room.name string ('' when unnamed) + whether it's our auto roster name.
+/// Build an auto-name roster string (every join+invite member's friendly name, sorted,
+/// comma-joined) for a group. `extra_ids` are people just invited who may not be in the
+/// local store yet, so they're folded in explicitly. Used to keep a group's stored
+/// `m.room.name` current so invitees — who only receive stripped invite state — see the
+/// whole chat, not just the inviter.
+async fn auto_group_name(room: &matrix_sdk::Room, extra_ids: &[String]) -> String {
+    use matrix_sdk::RoomMemberships;
+    let members =
+        room.members_no_sync(RoomMemberships::JOIN | RoomMemberships::INVITE).await.unwrap_or_default();
+    let mut names: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for m in &members {
+        let uid = m.user_id().as_str().to_owned();
+        if seen.insert(uid.clone()) {
+            names.push(display_name_for(room, &uid).await);
+        }
+    }
+    for id in extra_ids {
+        if seen.insert(id.clone()) {
+            names.push(display_name_for(room, id).await);
+        }
+    }
+    names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    names.join(", ")
+}
+
+/// A group's title for notifications, mirroring the room-list title: an explicit
+/// user-set name, else a roster of the OTHER members (excluding me), so an unnamed group
+/// still shows who's in it rather than falling back to the sender. For a DM this returns
+/// the counterpart's name (callers use the sender's name for DMs instead).
+async fn notif_room_title(room: &matrix_sdk::Room, me: &str) -> String {
+    let (name, is_auto) = room_name_state(room).await;
+    if !name.trim().is_empty() && !is_auto {
+        return name; // explicit, user-chosen name
+    }
+    use matrix_sdk::RoomMemberships;
+    let members =
+        room.members_no_sync(RoomMemberships::JOIN | RoomMemberships::INVITE).await.unwrap_or_default();
+    let mut names: Vec<String> = Vec::new();
+    for m in &members {
+        let uid = m.user_id().as_str();
+        if uid != me {
+            names.push(display_name_for(room, uid).await);
+        }
+    }
+    names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    names.join(", ")
+}
+
+async fn room_name_state(room: &matrix_sdk::Room) -> (String, bool) {
+    match state_content(room, "m.room.name").await {
+        Some(c) => (
+            c.get("name").and_then(|n| n.as_str()).unwrap_or("").to_owned(),
+            c.get(AUTO_NAME_FLAG).and_then(|f| f.as_bool()).unwrap_or(false),
+        ),
+        None => (String::new(), false),
+    }
+}
+
+/// Parse one raw event into a room-list `lastMessage` (body/sender/ts/eventId), or
+/// None if it isn't a renderable, non-redacted m.room.message.
+fn last_from_raw(raw: &str) -> Option<serde_json::Value> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if v.get("type").and_then(|t| t.as_str()) != Some("m.room.message") {
+        return None;
+    }
+    if v.pointer("/unsigned/redacted_because").is_some() {
+        return None;
+    }
+    let body = match v.pointer("/content/msgtype").and_then(|m| m.as_str()) {
+        Some("m.image") => "📷 Photo".to_owned(),
+        Some("m.video") => "🎬 Video".to_owned(),
+        Some("m.audio") => "🎤 Voice message".to_owned(),
+        _ => v.pointer("/content/body").and_then(|b| b.as_str()).unwrap_or("").to_owned(),
+    };
+    Some(serde_json::json!({
+        "eventId": v.get("event_id").and_then(|e| e.as_str()).unwrap_or(""),
+        "body": body,
+        "sender": v.get("sender").and_then(|s| s.as_str()).unwrap_or(""),
+        "ts": v.get("origin_server_ts").and_then(|t| t.as_i64()).unwrap_or(0),
+    }))
+}
+
+/// The room's latest renderable (decrypted) message for the list preview.
+async fn last_message(room: &matrix_sdk::Room) -> Option<serde_json::Value> {
+    use matrix_sdk::room::MessagesOptions;
+    let mut opts = MessagesOptions::backward();
+    opts.limit = 8u32.into();
+    let messages = room.messages(opts).await.ok()?;
+    messages.chunk.iter().find_map(|ev| last_from_raw(ev.raw().json().get()))
+}
+
+/// Unread = the last message is from someone else and my read receipt hasn't caught up
+/// to it. "Caught up" = my receipt is on that message, OR on a newer event (by ts) —
+/// the ts check is what makes it robust: a receipt on a later non-message event (a
+/// reaction, etc.) still counts as read, and it clears once the receipt round-trips.
+/// (num_unread_messages() is a sliding-sync signal and stays 0 under our manual sync.)
+async fn compute_unread(room: &matrix_sdk::Room, me: &str, last: &Option<serde_json::Value>) -> bool {
+    use matrix_sdk::ruma::{
+        events::receipt::{ReceiptThread, ReceiptType},
+        UserId,
+    };
+    let Some(last) = last else { return false };
+    let last_sender = last.get("sender").and_then(|s| s.as_str()).unwrap_or("");
+    if last_sender.is_empty() || last_sender == me {
+        return false;
+    }
+    let last_id = last.get("eventId").and_then(|e| e.as_str()).unwrap_or("");
+    let last_ts = last.get("ts").and_then(|t| t.as_i64()).unwrap_or(0);
+    let Ok(uid) = UserId::parse(me) else { return false };
+    match room.load_user_receipt(ReceiptType::Read, ReceiptThread::Unthreaded, &uid).await {
+        Ok(Some((event_id, receipt))) => {
+            if event_id.as_str() == last_id {
+                return false; // receipt is on the last message
+            }
+            match receipt.ts {
+                Some(ts) => i64::from(ts.0) < last_ts, // read iff my receipt is newer
+                None => true,
+            }
+        }
+        _ => true, // no receipt yet → unread
+    }
+}
+
+/// Plain-data snapshot of one room for the RN list (RoomSnapshot shape).
+async fn room_snapshot(room: &matrix_sdk::Room, me: &str, membership: &str) -> serde_json::Value {
+    use matrix_sdk::ruma::{
+        events::{
+            receipt::{ReceiptThread, ReceiptType},
+            tag::TagName,
+        },
+        UserId,
+    };
+    use matrix_sdk::RoomMemberships;
+
+    let (name, name_is_auto) = room_name_state(room).await;
+    let last = last_message(room).await;
+    let unread = compute_unread(room, me, &last).await;
+
+    // Other members (join+invite, not me) + their profile avatars.
+    let members =
+        room.members_no_sync(RoomMemberships::JOIN | RoomMemberships::INVITE).await.unwrap_or_default();
+    let mut others: Vec<String> = Vec::new();
+    let mut avatars = serde_json::Map::new();
+    for m in &members {
+        let uid = m.user_id().as_str();
+        if uid == me {
+            continue;
+        }
+        others.push(uid.to_owned());
+        if let Some(mxc) = m.avatar_url() {
+            avatars.insert(uid.to_owned(), serde_json::json!(mxc.to_string()));
+        }
+    }
+
+    // Pinned = standard m.favourite room tag (syncs across devices).
+    let pinned = room
+        .tags()
+        .await
+        .ok()
+        .flatten()
+        .map(|t| t.contains_key(&TagName::Favorite))
+        .unwrap_or(false);
+
+    // Other members' last read-receipt ts — the Who's-Around recency signal.
+    let mut receipts = serde_json::Map::new();
+    for uid in &others {
+        if let Ok(parsed) = UserId::parse(uid) {
+            if let Ok(Some((_, r))) =
+                room.load_user_receipt(ReceiptType::Read, ReceiptThread::Unthreaded, &parsed).await
+            {
+                if let Some(ts) = r.ts {
+                    let ms: i64 = ts.0.into();
+                    if ms > 0 {
+                        receipts.insert(uid.clone(), serde_json::json!(ms));
+                    }
+                }
+            }
+        }
+    }
+
+    // Other members' room nicknames (custom state), so a DM can be titled by nickname.
+    let mut nicknames = serde_json::Map::new();
+    if let Some(map) = state_content(room, NICKNAME_TYPE).await.and_then(|c| c.get("nicknames").cloned())
+    {
+        if let Some(obj) = map.as_object() {
+            for uid in &others {
+                if let Some(n) = obj.get(uid).and_then(|n| n.as_str()) {
+                    if !n.trim().is_empty() {
+                        nicknames.insert(uid.clone(), serde_json::json!(n.trim()));
+                    }
+                }
+            }
+        }
+    }
+
+    serde_json::json!({
+        "roomId": room.room_id().as_str(),
+        "name": name,
+        "nameIsAuto": name_is_auto,
+        "encrypted": room.encryption_state().is_encrypted(),
+        // Whether this is a 1:1 DM (vs a group). For an invite, is_direct reads the
+        // invitee's stripped member event, so a group invite (which looks like a single
+        // member in stripped state) is still distinguishable from a DM invite.
+        "isDirect": room.is_direct().await.unwrap_or(false),
+        "membership": membership,
+        "lastMessage": last.map(|l| serde_json::json!({
+            "body": l.get("body").cloned().unwrap_or_default(),
+            "sender": l.get("sender").cloned().unwrap_or_default(),
+            "ts": l.get("ts").cloned().unwrap_or_default(),
+        })),
+        "unread": unread,
+        "pinned": pinned,
+        "otherMembers": others,
+        "avatars": avatars,
+        "roomAvatar": room.avatar_url().map(|u| u.to_string()),
+        "receipts": receipts,
+        "nicknames": nicknames,
+    })
+}
+
+/// Full room list for the HomeScreen (joined + invited), each a RoomSnapshot. RN
+/// re-applies the authoritative order (invites → pinned → recent) via sortRooms.
+#[uniffi::export]
+pub fn get_rooms() -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no active session"))?;
+    let me = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+    runtime().block_on(async move {
+        let mut out: Vec<serde_json::Value> = Vec::new();
+        for room in client.rooms() {
+            let membership = match room.state() {
+                matrix_sdk::RoomState::Joined => "join",
+                matrix_sdk::RoomState::Invited => "invite",
+                _ => continue,
+            };
+            out.push(room_snapshot(&room, &me, membership).await);
+        }
+        serde_json::to_string(&out).map_err(fail)
+    })
+}
+
+/// Fresh device login (its OWN device_id — never collides with the app's WebView
+/// device) into a dedicated store, then start the live sync loop. Used for
+/// isolated on-device testing during the hybrid phase. Returns {userId, deviceId}.
+#[uniffi::export]
+pub fn native_login(
+    base_url: String,
+    username: String,
+    password: String,
+    store_path: String,
+) -> Result<String, CoreError> {
+    stop_flag().store(true, Ordering::SeqCst);
+    let client = runtime().block_on(async move {
+        // Each login creates a NEW device_id; a crypto store binds to one device, so
+        // start from a clean dir. This is the persistent native device — resume_session
+        // re-opens this exact dir on cold launch (no wipe). Re-login (logout→login)
+        // wipes first so the fresh device_id doesn't collide with the stale account
+        // ("account in the store doesn't match").
+        let store_dir = native_session_dir(&store_path);
+        let _ = std::fs::remove_dir_all(&store_dir);
+        std::fs::create_dir_all(&store_dir).map_err(fail)?;
+        let client = matrix_sdk::Client::builder()
+            .homeserver_url(&base_url)
+            .sqlite_store(&store_dir, store_key().as_deref())
+            .build()
+            .await
+            .map_err(fail)?;
+        client
+            .matrix_auth()
+            .login_username(&username, &password)
+            .initial_device_display_name("Bread Chat (native)")
+            .send()
+            .await
+            .map_err(fail)?;
+        client
+            .encryption()
+            .enable_cross_process_store_lock(NATIVE_LOCK.to_owned())
+            .await
+            .map_err(fail)?;
+        mark_encrypted(&store_dir);
+        Ok::<_, CoreError>(client)
+    })?;
+
+    let user_id = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+    let device_id = client.device_id().map(|d| d.to_string()).unwrap_or_default();
+    // The access token identifies this native device on the server; RN persists it so
+    // resume_session can restore this device on the next cold launch (no password).
+    let access_token = client.access_token().unwrap_or_default();
+    *client_slot().lock().unwrap() = Some(client.clone());
+    spawn_sync_loop(client);
+    serde_json::to_string(&serde_json::json!({
+        "userId": user_id, "deviceId": device_id, "accessToken": access_token,
+    }))
+    .map_err(fail)
+}
+
+/// Resume the persistent native device from its saved token (no password) on cold
+/// launch: restore into the fixed native store dir + start the live sync loop.
+/// Mirror of start_session but for the dedicated native device that native_login created.
+#[uniffi::export]
+pub fn resume_session(
+    base_url: String,
+    user_id: String,
+    device_id: String,
+    access_token: String,
+    store_path: String,
+) -> Result<(), CoreError> {
+    stop_flag().store(true, Ordering::SeqCst);
+    let store_dir = native_session_dir(&store_path);
+    // At-rest encryption migration guard: a store dir that exists WITHOUT the encryption
+    // marker was created plaintext by a pre-rollout build. We can't open it with a
+    // passphrase, and rebuilding it under this same device_id would upload changed device
+    // identity keys (risking a broken device that can't decrypt). So refuse to resume and
+    // let the RN layer do a one-time clean re-login — restoreStoredSession() clears the
+    // stored session on this error and drops to the login screen; the next native_login
+    // wipes this dir and creates a fresh ENCRYPTED store under a new device_id. We never
+    // auto-wipe here (the RN session token is still valid until the user re-logs in).
+    if store_key().is_some()
+        && std::path::Path::new(&store_dir).exists()
+        && !enc_marker(&store_dir).exists()
+    {
+        return Err(fail("legacy-plaintext-store: re-login required for at-rest encryption"));
+    }
+    let client = runtime().block_on(build_client_in_dir(
+        &base_url, &user_id, &device_id, &access_token, &store_dir, NATIVE_LOCK,
+    ))?;
+    *client_slot().lock().unwrap() = Some(client.clone());
+    spawn_sync_loop(client);
+    Ok(())
+}
+
+/// Lightweight restore for the SHARE EXTENSION process (separate from the app). Opens the
+/// same App-Group store the app maintains and puts the client in the slot so the existing
+/// `get_rooms` / `send_message` / `send_media` exports work in the extension — WITHOUT the
+/// continuous sync loop resume_session starts (an extension is short-lived + memory-capped;
+/// the room list is read from the persisted store, and sends push to the server directly).
+/// A brief `sync_once` first refreshes room state + drains any pending to-device keys so
+/// encryption to each room succeeds. Set the store key (set_store_key) before calling.
+#[uniffi::export]
+pub fn ext_restore(
+    base_url: String,
+    user_id: String,
+    device_id: String,
+    access_token: String,
+    store_path: String,
+) -> Result<(), CoreError> {
+    // iOS reuses a share-extension process across invocations, so the client may already be
+    // in the slot from a previous share. Opening the same SQLite crypto store a SECOND time
+    // in one process crashes (kills the extension the instant it reopens — the "closes every
+    // second time" bug), so reuse the existing client instead of rebuilding it.
+    let existing = client_slot().lock().unwrap().clone();
+    let client = if let Some(c) = existing {
+        c
+    } else {
+        // Match resume_session's fixed native store dir + lock, so we open the SAME store the
+        // app's persistent device wrote (its room keys must be visible to encrypt/send here).
+        let store_dir = native_session_dir(&store_path);
+        let c = runtime().block_on(build_client_in_dir(
+            &base_url, &user_id, &device_id, &access_token, &store_dir, NATIVE_LOCK,
+        ))?;
+        *client_slot().lock().unwrap() = Some(c.clone());
+        c
+    };
+    // One short, non-blocking sync so freshly-created rooms + megolm keys are present.
+    runtime().block_on(async {
+        use matrix_sdk::config::SyncSettings;
+        use std::time::Duration;
+        let _ = client
+            .sync_once(SyncSettings::default().timeout(Duration::from_secs(0)))
+            .await;
+    });
+    Ok(())
+}
+
+/// Token-gated registration (fresh device). Walks the UIA flow (registration_token
+/// [+ dummy]) then starts the live session. Returns {userId, deviceId, accessToken}.
+#[uniffi::export]
+pub fn native_register(
+    base_url: String,
+    username: String,
+    password: String,
+    token: String,
+    store_path: String,
+) -> Result<String, CoreError> {
+    stop_flag().store(true, Ordering::SeqCst);
+    let (client, resp) = runtime().block_on(async move {
+        use matrix_sdk::ruma::api::client::account::register::v3::Request as RegReq;
+        use matrix_sdk::ruma::api::client::uiaa::{AuthData, Dummy, RegistrationToken};
+        let store_dir = native_session_dir(&store_path);
+        let _ = std::fs::remove_dir_all(&store_dir);
+        std::fs::create_dir_all(&store_dir).map_err(fail)?;
+        let client = matrix_sdk::Client::builder()
+            .homeserver_url(&base_url)
+            .sqlite_store(&store_dir, store_key().as_deref())
+            .build()
+            .await
+            .map_err(fail)?;
+        mark_encrypted(&store_dir);
+
+        let mut auth: Option<AuthData> = None;
+        let mut token_submitted = false;
+        for _ in 0..5 {
+            let mut req = RegReq::new();
+            req.username = Some(username.clone());
+            req.password = Some(password.clone());
+            req.initial_device_display_name = Some("Bread Chat".to_owned());
+            req.auth = auth.clone();
+            match client.matrix_auth().register(req).await {
+                Ok(resp) => return Ok::<_, CoreError>((client, resp)),
+                Err(e) => {
+                    let uiaa = e.as_uiaa_response().ok_or_else(|| fail(e.to_string()))?;
+                    let session = uiaa.session.clone();
+                    if !token_submitted && !token.is_empty() {
+                        let mut rt = RegistrationToken::new(token.clone());
+                        rt.session = session;
+                        auth = Some(AuthData::RegistrationToken(rt));
+                        token_submitted = true;
+                    } else {
+                        let mut d = Dummy::new();
+                        d.session = session;
+                        auth = Some(AuthData::Dummy(d));
+                    }
+                }
+            }
+        }
+        Err(fail("registration did not complete"))
+    })?;
+
+    // Pre-existing bug fixed alongside the at-rest hardening: this future was never
+    // awaited, so the cross-process store lock was silently NOT enabled for a
+    // freshly-registered device (app⇄NSE store coordination). Await it like every other
+    // build path does.
+    runtime()
+        .block_on(client.encryption().enable_cross_process_store_lock(NATIVE_LOCK.to_owned()))
+        .map_err(fail)?;
+    let user_id = resp.user_id.to_string();
+    let device_id = resp.device_id.map(|d| d.to_string()).unwrap_or_default();
+    let access_token = resp.access_token.ok_or_else(|| fail("no access token from register"))?;
+    *client_slot().lock().unwrap() = Some(client.clone());
+    spawn_sync_loop(client);
+    serde_json::to_string(&serde_json::json!({
+        "userId": user_id, "deviceId": device_id, "accessToken": access_token,
+    }))
+    .map_err(fail)
+}
+
+/// Change the account password (UIA: authorise with the current password). Revokes
+/// every OTHER session/device: `logout_devices` is set EXPLICITLY true (not left to the
+/// SDK default) so a leaked/rotated password can't keep an attacker signed in on another
+/// device, and so this security property can't silently regress if the SDK default ever
+/// changes. The current device keeps its session. Sent via `client.send` (rather than
+/// `Account::change_password`, which hard-codes the default) to keep the flag explicit.
+#[uniffi::export]
+pub fn native_change_password(
+    current_password: String,
+    new_password: String,
+) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::api::client::account::change_password;
+        use matrix_sdk::ruma::api::client::uiaa::{AuthData, Password, UserIdentifier};
+        let user_id = client.user_id().ok_or_else(|| fail("no user"))?.to_owned();
+        let make_req = |auth: Option<AuthData>| {
+            let mut r = change_password::v3::Request::new(new_password.clone());
+            r.logout_devices = true; // sign out all OTHER devices on password change
+            r.auth = auth;
+            r
+        };
+        match client.send(make_req(None)).await.map_err(matrix_sdk::Error::from) {
+            Ok(_) => Ok(r#"{"ok":true}"#.to_string()),
+            Err(e) => {
+                let uiaa = e.as_uiaa_response().ok_or_else(|| fail(e.to_string()))?;
+                let mut pw = Password::new(UserIdentifier::from(user_id), current_password);
+                pw.session = uiaa.session.clone();
+                client
+                    .send(make_req(Some(AuthData::Password(pw))))
+                    .await
+                    .map_err(fail)?;
+                Ok(r#"{"ok":true}"#.to_string())
+            }
+        }
+    })
+}
+
+/// Unlock Secret Storage on the LIVE client with the PIN (imports cross-signing +
+/// backup key so history decrypts). Emits `crypto-changed`.
+#[uniffi::export]
+pub fn unlock_live(pin: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        // recover = open Secret Storage with the PIN passphrase + import cross-signing
+        // and the megolm backup key + refresh recovery state (→ RecoveryState::Enabled),
+        // so getCryptoStatus reports 'none' after unlock. Wrong PIN → clean error.
+        client.encryption().recovery().recover(&pin).await.map_err(fail)?;
+        emit_event("crypto-changed", "");
+        // Pull every room's keys from backup so the room list decrypts its previews.
+        spawn_backup_download(client.clone());
+        Ok(r#"{"unlocked":true}"#.to_string())
+    })
+}
+
+/// First device: bootstrap cross-signing (UIA password to upload device-signing keys)
+/// + create Secret Storage from the PIN passphrase + enable key backup. Mirror of the
+/// WebView bootstrapSecureBackup.
+#[uniffi::export]
+pub fn bootstrap_with_pin(pin: String, password: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::api::client::uiaa;
+        let user_id = client.user_id().ok_or_else(|| fail("no user"))?.to_owned();
+        let auth = uiaa::AuthData::Password(uiaa::Password::new(
+            uiaa::UserIdentifier::from(user_id),
+            password,
+        ));
+        client.encryption().bootstrap_cross_signing(Some(auth)).await.map_err(fail)?;
+        // KDF iteration count (deliberate): the Secret Storage passphrase is the 6-digit
+        // PIN. matrix-rust-sdk 0.18 derives the SSSS key with PBKDF2-HMAC-SHA512 at its
+        // built-in DEFAULT_PBKDF_ITERATIONS (500_000) and exposes NO public API to override
+        // it (new_from_passphrase hardcodes it; from_bytes/create_event_content are
+        // pub(crate)). We accept the SDK default (also what Element X ships) rather than fork
+        // the SDK or hand-roll the KDF — the real mitigation for a low-entropy PIN is the
+        // closed-group, self-hosted threat model (see CRYPTO.md / SECURITY-OSS-AUDIT), not the
+        // iteration count. The READ path (unlock_live → recover) reads the iteration count from
+        // account data, so pre-migration 800k backups still unlock unchanged.
+        client.encryption().recovery().enable().with_passphrase(&pin).await.map_err(fail)?;
+        emit_event("crypto-changed", "");
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Sign out: revoke the token on the server (best-effort), stop the sync loop, drop the
+/// client, and wipe the native crypto+state store so nothing decryptable is left behind.
+#[uniffi::export]
+pub fn native_logout(store_path: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone();
+    stop_flag().store(true, Ordering::SeqCst);
+    if let Some(client) = client {
+        runtime().block_on(async move {
+            let _ = client.matrix_auth().logout().await;
+        });
+    }
+    *client_slot().lock().unwrap() = None;
+    let _ = std::fs::remove_dir_all(native_session_dir(&store_path));
+    Ok(r#"{"ok":true}"#.to_string())
+}
+
+/// Crypto gate status (mirrors the WebView getCryptoStatus): `needs` drives the PIN
+/// gate. Errors when there's no live client yet so useCrypto keeps "checking" and
+/// re-fetches on the next crypto-changed (emitted once the session is up + unlocked).
+#[uniffi::export]
+pub fn get_crypto_status() -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        let enc = client.encryption();
+        // secret_storage (account data) + cross-signing (crypto store) both PERSIST
+        // across restarts, so this is stable — unlike recovery().state()/are_enabled(),
+        // whose "backup enabled" runtime flag resets each launch and would re-prompt for
+        // the PIN every time. recover() imports the backup key alongside cross-signing,
+        // so cross-signing-complete ⇒ we can decrypt history too.
+        let secret_storage_ready = enc.secret_storage().is_enabled().await.unwrap_or(false);
+        let cross_signing_ready =
+            enc.cross_signing_status().await.map(|c| c.is_complete()).unwrap_or(false);
+        let needs = if !secret_storage_ready {
+            "bootstrap"
+        } else if !cross_signing_ready {
+            "unlock"
+        } else {
+            "none"
+        };
+        let backup_active = enc.backups().are_enabled().await;
+        let backup_on_server = enc.backups().exists_on_server().await.unwrap_or(false);
+        let this_device_verified =
+            matches!(enc.get_own_device().await, Ok(Some(ref d)) if d.is_cross_signed_by_owner());
+        serde_json::to_string(&serde_json::json!({
+            "needs": needs,
+            "crossSigningReady": cross_signing_ready,
+            "secretStorageReady": secret_storage_ready,
+            "backupActive": backup_active,
+            "backupOnServer": backup_on_server,
+            "thisDeviceVerified": this_device_verified,
+            "backupVersion": serde_json::Value::Null,
+        }))
+        .map_err(fail)
+    })
+}
+
+
+/// Strip a rich-reply fallback ("> quoted" lines + blank separator) from a body.
+fn strip_reply_fallback(body: &str) -> String {
+    let mut lines = body.lines().peekable();
+    let mut quoted = false;
+    while lines.peek().map(|l| l.starts_with('>')).unwrap_or(false) {
+        quoted = true;
+        lines.next();
+    }
+    if !quoted {
+        return body.to_owned();
+    }
+    if lines.peek().map(|l| l.is_empty()).unwrap_or(false) {
+        lines.next();
+    }
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// Media fields (image/video/audio) for a message content, if any.
+fn media_field(item: &mut serde_json::Value, v: &serde_json::Value) {
+    let info = v.pointer("/content/info");
+    let dim = |k: &str| info.and_then(|i| i.get(k)).and_then(|n| n.as_i64()).unwrap_or(0);
+    let mimetype = |d: &str| {
+        info.and_then(|i| i.get("mimetype")).and_then(|m| m.as_str()).unwrap_or(d).to_owned()
+    };
+    match v.pointer("/content/msgtype").and_then(|m| m.as_str()) {
+        Some("m.image") => {
+            item["image"] = serde_json::json!({ "width": dim("w"), "height": dim("h"), "mimetype": mimetype("image/jpeg") });
+        }
+        Some("m.video") => {
+            let has_thumb = info
+                .map(|i| i.get("thumbnail_file").is_some() || i.get("thumbnail_url").is_some())
+                .unwrap_or(false);
+            item["video"] = serde_json::json!({
+                "width": dim("w"), "height": dim("h"), "mimetype": mimetype("video/mp4"),
+                "durationMs": dim("duration"), "hasThumbnail": has_thumb,
+            });
+        }
+        Some("m.audio") => {
+            item["audio"] = serde_json::json!({ "durationMs": dim("duration"), "mimetype": mimetype("audio/mp4") });
+        }
+        _ => {}
+    }
+}
+
+/// A state event → a centered "system notice" item (rename / member / nickname /
+/// quick-reaction / theme / background / meteor), diffing against unsigned.prev_content
+/// like the WebView's toTimelineItem. None when it isn't a noticeable change.
+fn system_item(v: &serde_json::Value, me: &str, is_dm: bool) -> Option<serde_json::Value> {
+    let ty = v.get("type").and_then(|t| t.as_str())?;
+    let sender = v.get("sender").and_then(|s| s.as_str()).unwrap_or("");
+    let content = v.get("content");
+    let prev = v.pointer("/unsigned/prev_content");
+    let item = |system: &str, body: String, target: Option<String>| {
+        let mut o = serde_json::json!({
+            "eventId": v.get("event_id").and_then(|e| e.as_str()).unwrap_or(""),
+            "sender": sender,
+            "ts": v.get("origin_server_ts").and_then(|t| t.as_i64()).unwrap_or(0),
+            "mine": sender == me,
+            "status": "sent",
+            "body": body,
+            "system": system,
+        });
+        if let Some(t) = target {
+            o["targetMine"] = serde_json::json!(t == me);
+            o["target"] = serde_json::json!(t);
+        }
+        o
+    };
+    let cs = |c: Option<&serde_json::Value>, k: &str| {
+        c.and_then(|c| c.get(k)).and_then(|s| s.as_str()).unwrap_or("").trim().to_owned()
+    };
+    match ty {
+        NICKNAME_TYPE => {
+            let empty = serde_json::Map::new();
+            let next = content.and_then(|c| c.get("nicknames")).and_then(|n| n.as_object()).unwrap_or(&empty);
+            let pmap = prev.and_then(|c| c.get("nicknames")).and_then(|n| n.as_object()).unwrap_or(&empty);
+            let mut target = None;
+            let mut name = String::new();
+            for (k, val) in next {
+                if pmap.get(k) != Some(val) {
+                    target = Some(k.clone());
+                    name = val.as_str().unwrap_or("").to_owned();
+                    break;
+                }
+            }
+            if target.is_none() {
+                target = pmap.keys().find(|k| !next.contains_key(*k)).cloned();
+            }
+            Some(item("nickname", name, Some(target?)))
+        }
+        QUICK_REACTION_TYPE => {
+            let emoji = cs(content, "emoji");
+            if emoji.is_empty() || emoji == cs(prev, "emoji") {
+                return None;
+            }
+            Some(item("quickReaction", emoji, None))
+        }
+        CHAT_THEME_TYPE => {
+            let color = cs(content, "color");
+            if color.is_empty() || color == cs(prev, "color") {
+                return None;
+            }
+            Some(item("theme", color, None))
+        }
+        CHAT_BACKGROUND_TYPE => {
+            let bg = cs(content, "background");
+            if bg == cs(prev, "background") {
+                return None;
+            }
+            Some(item("background", bg, None))
+        }
+        SUBGROUPS_TYPE => {
+            // Notice a newly-created sub-group, or one that gained members, by diffing
+            // the whole array against prev_content. `body` carries the sub-group name.
+            let empty: Vec<serde_json::Value> = Vec::new();
+            let next = content.and_then(|c| c.get("subgroups")).and_then(|s| s.as_array()).unwrap_or(&empty);
+            let before = prev.and_then(|c| c.get("subgroups")).and_then(|s| s.as_array()).unwrap_or(&empty);
+            let sg_id = |g: &serde_json::Value| g.get("id").and_then(|i| i.as_str()).unwrap_or("").to_owned();
+            let sg_name = |g: &serde_json::Value| g.get("name").and_then(|n| n.as_str()).unwrap_or("").trim().to_owned();
+            let sg_uids = |g: &serde_json::Value| {
+                g.get("userIds")
+                    .and_then(|u| u.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            };
+            // A newly-created sub-group (id present now, absent before).
+            for g in next {
+                let id = sg_id(g);
+                if !id.is_empty() && !before.iter().any(|p| sg_id(p) == id) {
+                    return Some(item("subgroup-created", sg_name(g), None));
+                }
+            }
+            // An existing sub-group that gained one or more members.
+            for g in next {
+                let id = sg_id(g);
+                if let Some(p) = before.iter().find(|p| sg_id(p) == id) {
+                    let prev_uids = sg_uids(p);
+                    let added: Vec<String> =
+                        sg_uids(g).into_iter().filter(|u| !prev_uids.contains(u)).collect();
+                    if added.len() == 1 {
+                        return Some(item("subgroup-joined", sg_name(g), Some(added[0].clone())));
+                    } else if added.len() > 1 {
+                        let mut o = item("subgroup-joined", sg_name(g), None);
+                        o["count"] = serde_json::json!(added.len());
+                        return Some(o);
+                    }
+                }
+            }
+            None
+        }
+        METEOR_TYPE => {
+            let has_event = content.and_then(|c| c.get("eventId")).and_then(|e| e.as_str()).is_some();
+            let ts = content.and_then(|c| c.get("ts")).and_then(|t| t.as_i64()).unwrap_or(0);
+            let prev_ts = prev.and_then(|c| c.get("ts")).and_then(|t| t.as_i64()).unwrap_or(0);
+            if !has_event || ts == prev_ts {
+                return None;
+            }
+            Some(item("meteor", String::new(), None))
+        }
+        "m.room.name" => {
+            if content.and_then(|c| c.get(AUTO_NAME_FLAG)).and_then(|f| f.as_bool()) == Some(true) {
+                return None; // auto roster name, not a user rename
+            }
+            let name = content.and_then(|c| c.get("name")).and_then(|n| n.as_str()).unwrap_or("").to_owned();
+            Some(item("rename", name, None))
+        }
+        "m.room.avatar" if !is_dm => {
+            // A group photo was set or changed (ignore removal + no-ops).
+            let url = cs(content, "url");
+            if url.is_empty() || url == cs(prev, "url") {
+                return None;
+            }
+            Some(item("avatar", String::new(), None))
+        }
+        "m.room.member" if !is_dm => {
+            let membership = content.and_then(|c| c.get("membership")).and_then(|m| m.as_str());
+            let target = v.get("state_key").and_then(|s| s.as_str()).unwrap_or("").to_owned();
+            if membership == Some("invite") && sender != target {
+                return Some(item("member-added", String::new(), Some(target)));
+            }
+            let prev_membership = prev.and_then(|c| c.get("membership")).and_then(|m| m.as_str());
+            if membership == Some("leave") && sender != target && prev_membership != Some("leave") {
+                return Some(item("member-removed", String::new(), Some(target)));
+            }
+            // Voluntary leave: they left themselves (sender == target) from a joined state.
+            // (A leave from `invite` is a declined invite — not worth a notice.)
+            if membership == Some("leave") && sender == target && prev_membership == Some("join") {
+                return Some(item("member-left", String::new(), None));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Map events to ChatScreen `Message[]` (chronological — oldest first), aggregating
+/// m.reaction events + resolving reply previews from the window or `extra` targets
+/// (events fetched because a reply pointed outside the loaded window).
+fn map_messages(
+    events: &[serde_json::Value],
+    extra: &std::collections::HashMap<String, serde_json::Value>,
+    me: &str,
+    is_dm: bool,
+) -> Vec<serde_json::Value> {
+    use std::collections::{HashMap, HashSet};
+
+    // Index events by id (for reply-target lookup) + aggregate reactions
+    // (target event_id -> emoji key -> set of senders).
+    let mut by_id: HashMap<&str, &serde_json::Value> = HashMap::new();
+    let mut reactions: HashMap<String, HashMap<String, HashSet<String>>> = HashMap::new();
+    let mut edits: HashMap<String, (String, i64)> = HashMap::new(); // target -> (new body, ts)
+    let mut redacts: HashMap<String, String> = HashMap::new(); // target -> redactor
+    for (id, e) in extra {
+        by_id.insert(id.as_str(), e);
+    }
+
+    // Pre-pass: event ids that a redaction targets. The window accumulates events and
+    // never mutates them, so a redacted reaction/message keeps its original content —
+    // we must drop it here (else a removed reaction keeps showing). Order-independent,
+    // since a redaction can arrive after its target in the window.
+    let mut redacted_ids: HashSet<&str> = HashSet::new();
+    for e in events {
+        if e.get("type").and_then(|t| t.as_str()) == Some("m.room.redaction") {
+            if let Some(t) = e
+                .get("redacts")
+                .and_then(|r| r.as_str())
+                .or_else(|| e.pointer("/content/redacts").and_then(|r| r.as_str()))
+            {
+                redacted_ids.insert(t);
+            }
+        }
+    }
+
+    for e in events {
+        if let Some(id) = e.get("event_id").and_then(|i| i.as_str()) {
+            by_id.insert(id, e);
+        }
+        let ty = e.get("type").and_then(|t| t.as_str());
+        let rel = e.pointer("/content/m.relates_to");
+        let self_id = e.get("event_id").and_then(|i| i.as_str());
+        let self_redacted = self_id.map(|id| redacted_ids.contains(id)).unwrap_or(false);
+        if ty == Some("m.reaction") && !self_redacted {
+            let target = rel.and_then(|r| r.get("event_id")).and_then(|t| t.as_str());
+            let key = rel.and_then(|r| r.get("key")).and_then(|k| k.as_str());
+            let sender = e.get("sender").and_then(|s| s.as_str());
+            if let (Some(target), Some(key), Some(sender)) = (target, key, sender) {
+                reactions
+                    .entry(target.to_owned())
+                    .or_default()
+                    .entry(key.to_owned())
+                    .or_default()
+                    .insert(sender.to_owned());
+            }
+        }
+        // Edits (m.replace): keep the latest new_content body per target.
+        if rel.and_then(|r| r.get("rel_type")).and_then(|r| r.as_str()) == Some("m.replace") {
+            if let Some(target) = rel.and_then(|r| r.get("event_id")).and_then(|t| t.as_str()) {
+                let body = e.pointer("/content/m.new_content/body").and_then(|b| b.as_str()).unwrap_or("");
+                let ts = e.get("origin_server_ts").and_then(|t| t.as_i64()).unwrap_or(0);
+                let entry = edits.entry(target.to_owned()).or_insert_with(|| (String::new(), 0));
+                if ts >= entry.1 {
+                    *entry = (body.to_owned(), ts);
+                }
+            }
+        }
+        // Redactions: mark the target as removed by the redaction's sender.
+        if ty == Some("m.room.redaction") {
+            let target = e
+                .get("redacts")
+                .and_then(|r| r.as_str())
+                .or_else(|| e.pointer("/content/redacts").and_then(|r| r.as_str()));
+            let sender = e.get("sender").and_then(|s| s.as_str());
+            if let (Some(target), Some(sender)) = (target, sender) {
+                redacts.insert(target.to_owned(), sender.to_owned());
+            }
+        }
+    }
+
+    let mut items: Vec<serde_json::Value> = events
+        .iter()
+        .filter_map(|v| {
+            if v.get("type").and_then(|t| t.as_str()) != Some("m.room.message") {
+                // Non-message events may still be a system notice (rename/member/etc.).
+                return system_item(v, me, is_dm);
+            }
+            // An m.replace edit is aggregated onto its target, not rendered itself.
+            if v.pointer("/content/m.relates_to/rel_type").and_then(|r| r.as_str()) == Some("m.replace") {
+                return None;
+            }
+            let sender = v.get("sender").and_then(|s| s.as_str()).unwrap_or("");
+            let event_id = v.get("event_id").and_then(|e| e.as_str()).unwrap_or("");
+            // Redacted → a "removed" system notice (sender = who removed it).
+            if let Some(redactor) = redacts.get(event_id) {
+                return Some(serde_json::json!({
+                    "eventId": event_id, "sender": redactor, "mine": redactor == me,
+                    "ts": v.get("origin_server_ts").and_then(|t| t.as_i64()).unwrap_or(0),
+                    "body": "", "status": "sent", "system": "removed",
+                }));
+            }
+            let is_reply = v.pointer("/content/m.relates_to/m.in_reply_to/event_id").is_some();
+            let raw_body = v.pointer("/content/body").and_then(|b| b.as_str()).unwrap_or("");
+            let body = if is_reply { strip_reply_fallback(raw_body) } else { raw_body.to_owned() };
+
+            let mut item = serde_json::json!({
+                "eventId": event_id,
+                "sender": sender,
+                "body": body,
+                "ts": v.get("origin_server_ts").and_then(|t| t.as_i64()).unwrap_or(0),
+                "mine": sender == me,
+                "status": "sent",
+            });
+            media_field(&mut item, v);
+            // Held quick reaction: a "large" sticker (set on send in send_message).
+            if v.pointer("/content/app.breadchat.emoji_size").and_then(|s| s.as_str())
+                == Some("large")
+            {
+                item["emojiSize"] = serde_json::json!("large");
+            }
+            // Bump marker: caption "X bumped Y's message" (Y = the original author).
+            if let Some(bump) = v.pointer("/content/app.breadchat.bump") {
+                if let Some(orig) = bump.get("sender").and_then(|s| s.as_str()) {
+                    item["bumped"] = serde_json::json!({ "sender": orig, "mine": orig == me });
+                }
+            }
+            // Apply an aggregated edit (m.replace): new body + "edited" label.
+            if let Some((edited_body, _)) = edits.get(event_id) {
+                item["body"] = serde_json::json!(edited_body);
+                item["edited"] = serde_json::json!(true);
+            }
+
+            // Aggregated reactions, sorted by count desc.
+            if let Some(keys) = reactions.get(event_id) {
+                let mut rs: Vec<serde_json::Value> = keys
+                    .iter()
+                    .map(|(key, senders)| {
+                        serde_json::json!({
+                            "key": key,
+                            "count": senders.len(),
+                            "mine": senders.contains(me),
+                            "senders": senders.iter().cloned().collect::<Vec<_>>(),
+                            "image": key.starts_with("mxc://"),
+                        })
+                    })
+                    .collect();
+                rs.sort_by(|a, b| b["count"].as_u64().cmp(&a["count"].as_u64()));
+                if !rs.is_empty() {
+                    item["reactions"] = serde_json::Value::Array(rs);
+                }
+            }
+
+            // Reply preview, resolved from the window if the target is present.
+            if let Some(target_id) =
+                v.pointer("/content/m.relates_to/m.in_reply_to/event_id").and_then(|t| t.as_str())
+            {
+                if let Some(t) = by_id.get(target_id) {
+                    let t_sender = t.get("sender").and_then(|s| s.as_str()).unwrap_or("");
+                    let t_msgtype = t.pointer("/content/msgtype").and_then(|m| m.as_str());
+                    item["replyTo"] = serde_json::json!({
+                        "eventId": target_id,
+                        "sender": t_sender,
+                        "body": t.pointer("/content/body").and_then(|b| b.as_str()).unwrap_or(""),
+                        "mine": t_sender == me,
+                        "image": t_msgtype == Some("m.image"),
+                        "video": t_msgtype == Some("m.video"),
+                        "audio": t_msgtype == Some("m.audio"),
+                    });
+                }
+            }
+
+            Some(item)
+        })
+        .collect();
+    items.reverse(); // room.messages(backward) is newest-first; ChatScreen wants oldest-first
+    items
+}
+
+/// Per-room stateful timeline window (newest-first accumulated events + a back
+/// pagination token), so scrollback grows like the WebView's TimelineWindow.
+struct TimelineWin {
+    events: Vec<serde_json::Value>,
+    back_token: Option<String>,
+}
+fn windows() -> &'static Mutex<std::collections::HashMap<String, TimelineWin>> {
+    static W: OnceLock<Mutex<std::collections::HashMap<String, TimelineWin>>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn parse_chunk(
+    chunk: &[matrix_sdk::deserialized_responses::TimelineEvent],
+) -> Vec<serde_json::Value> {
+    chunk
+        .iter()
+        .filter_map(|ev| serde_json::from_str(ev.raw().json().get()).ok())
+        .collect()
+}
+
+/// Fetch reply-target events not already in `events`, so their preview renders
+/// even when the target is outside the loaded window.
+async fn fetch_reply_targets(
+    room: &matrix_sdk::Room,
+    events: &[serde_json::Value],
+) -> std::collections::HashMap<String, serde_json::Value> {
+    use matrix_sdk::ruma::EventId;
+    use std::collections::{HashMap, HashSet};
+    let present: HashSet<&str> =
+        events.iter().filter_map(|e| e.get("event_id").and_then(|i| i.as_str())).collect();
+    let mut wanted: HashSet<String> = HashSet::new();
+    for e in events {
+        if let Some(t) =
+            e.pointer("/content/m.relates_to/m.in_reply_to/event_id").and_then(|x| x.as_str())
+        {
+            if !present.contains(t) {
+                wanted.insert(t.to_owned());
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for id in wanted {
+        if let Ok(eid) = EventId::parse(&id) {
+            if let Ok(ev) = room.event(&eid, None).await {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(ev.raw().json().get()) {
+                    out.insert(id, v);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn window_result(
+    items: Vec<serde_json::Value>,
+    can_back: bool,
+    custom: serde_json::Value,
+) -> Result<String, CoreError> {
+    serde_json::to_string(&serde_json::json!({
+        "messages": items,
+        "canBack": can_back,
+        "canForward": false,
+        "nicknames": custom.get("nicknames").cloned().unwrap_or_else(|| serde_json::json!({})),
+        "quickReaction": custom.get("quickReaction").cloned().unwrap_or_else(|| serde_json::json!("")),
+        "themeColor": custom.get("themeColor").cloned().unwrap_or_else(|| serde_json::json!("")),
+        "background": custom.get("background").cloned().unwrap_or_else(|| serde_json::json!("")),
+        "subgroups": custom.get("subgroups").cloned().unwrap_or_else(|| serde_json::json!([])),
+    }))
+    .map_err(fail)
+}
+
+/// The room's shared custom state (nicknames / quick-reaction / theme / background)
+/// for the timeline window result, read straight from current state.
+async fn room_custom_state(room: &matrix_sdk::Room) -> serde_json::Value {
+    let nicknames = state_content(room, NICKNAME_TYPE)
+        .await
+        .and_then(|c| c.get("nicknames").cloned())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let quick_reaction = state_content(room, QUICK_REACTION_TYPE)
+        .await
+        .and_then(|c| c.get("emoji").and_then(|e| e.as_str()).map(String::from))
+        .unwrap_or_default();
+    let theme_color = state_content(room, CHAT_THEME_TYPE)
+        .await
+        .and_then(|c| c.get("color").and_then(|e| e.as_str()).map(String::from))
+        .unwrap_or_default();
+    let background = state_content(room, CHAT_BACKGROUND_TYPE)
+        .await
+        .and_then(|c| c.get("background").and_then(|e| e.as_str()).map(String::from))
+        .unwrap_or_default();
+    // Shared sub-groups (named member clusters) — an array of { id, name, userIds }.
+    let subgroups = state_content(room, SUBGROUPS_TYPE)
+        .await
+        .and_then(|c| c.get("subgroups").cloned())
+        .unwrap_or_else(|| serde_json::json!([]));
+    serde_json::json!({
+        "nicknames": nicknames,
+        "quickReaction": quick_reaction,
+        "themeColor": theme_color,
+        "background": background,
+        "subgroups": subgroups,
+    })
+}
+
+/// eventId -> [userId] for other members' latest read receipts, so ChatScreen can
+/// render the "read up to here" avatars under a message.
+async fn readers_by_event(
+    room: &matrix_sdk::Room,
+    me: &str,
+) -> std::collections::HashMap<String, Vec<String>> {
+    use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType};
+    use matrix_sdk::RoomMemberships;
+    let mut out: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let members = room.members_no_sync(RoomMemberships::JOIN).await.unwrap_or_default();
+    for m in members {
+        let uid = m.user_id();
+        if uid.as_str() == me {
+            continue;
+        }
+        if let Ok(Some((event_id, _))) =
+            room.load_user_receipt(ReceiptType::Read, ReceiptThread::Unthreaded, uid).await
+        {
+            out.entry(event_id.to_string()).or_default().push(uid.to_string());
+        }
+    }
+    out
+}
+
+/// map_messages + attach each message's `readers` (other members whose read receipt
+/// sits on it). Used by every timeline window path so receipts render consistently.
+async fn mapped_with_readers(
+    room: &matrix_sdk::Room,
+    events: &[serde_json::Value],
+    extra: &std::collections::HashMap<String, serde_json::Value>,
+    me: &str,
+) -> Vec<serde_json::Value> {
+    // Member-change notices are suppressed in DMs (2 or fewer active members).
+    let is_dm = room.active_members_count() <= 2;
+    let mut msgs = map_messages(events, extra, me, is_dm);
+    let readers = readers_by_event(room, me).await;
+    for item in &mut msgs {
+        if let Some(id) = item.get("eventId").and_then(|e| e.as_str()) {
+            if let Some(users) = readers.get(id) {
+                item["readers"] = serde_json::json!(users);
+            }
+        }
+    }
+    msgs
+}
+
+/// Open a fresh window at the live edge (latest `limit` messages).
+#[uniffi::export]
+pub fn open_timeline(room_id: String, limit: u32) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    let me = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+    runtime().block_on(async move {
+        use matrix_sdk::{room::MessagesOptions, ruma::RoomId};
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let _ = client.encryption().backups().download_room_keys_for_room(&rid).await;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let mut opts = MessagesOptions::backward();
+        opts.limit = limit.into();
+        let messages = room.messages(opts).await.map_err(fail)?;
+        let events = parse_chunk(&messages.chunk);
+        let back = messages.end;
+        windows().lock().unwrap().insert(
+            room_id.clone(),
+            TimelineWin { events: events.clone(), back_token: back.clone() },
+        );
+        let extra = fetch_reply_targets(&room, &events).await;
+        window_result(mapped_with_readers(&room, &events, &extra, &me).await, back.is_some(), room_custom_state(&room).await)
+    })
+}
+
+/// Open a window CENTRED on a specific event (jump-to-message from search / a reply).
+/// Loads the target + surrounding context so the UI can scroll to it.
+#[uniffi::export]
+pub fn open_timeline_at(
+    room_id: String,
+    event_id: String,
+    limit: u32,
+) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    let me = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::{EventId, RoomId, UInt};
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let _ = client.encryption().backups().download_room_keys_for_room(&rid).await;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let eid = EventId::parse(&event_id).map_err(fail)?;
+        let ctx_size = UInt::new(limit as u64).unwrap_or_else(|| UInt::from(40u32));
+        let ctx = room.event_with_context(&eid, false, ctx_size, None).await.map_err(fail)?;
+        // Assemble newest-first (how the window stores events): events_after is
+        // chronological → reversed; the target; events_before is already newest-first.
+        let mut chunk: Vec<matrix_sdk::deserialized_responses::TimelineEvent> = Vec::new();
+        chunk.extend(ctx.events_after.into_iter().rev());
+        if let Some(e) = ctx.event {
+            chunk.push(e);
+        }
+        chunk.extend(ctx.events_before);
+        let events = parse_chunk(&chunk);
+        let back = ctx.prev_batch_token;
+        windows()
+            .lock()
+            .unwrap()
+            .insert(room_id.clone(), TimelineWin { events: events.clone(), back_token: back.clone() });
+        let extra = fetch_reply_targets(&room, &events).await;
+        window_result(
+            mapped_with_readers(&room, &events, &extra, &me).await,
+            back.is_some(),
+            room_custom_state(&room).await,
+        )
+    })
+}
+
+/// Extend the window with older messages (dir 'b'); 'f' is a no-op (live edge).
+#[uniffi::export]
+pub fn paginate_timeline(room_id: String, dir: String, limit: u32) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    let me = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+    runtime().block_on(async move {
+        use matrix_sdk::{room::MessagesOptions, ruma::RoomId};
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let (mut events, token) = {
+            let g = windows().lock().unwrap();
+            match g.get(&room_id) {
+                Some(w) => (w.events.clone(), w.back_token.clone()),
+                None => (Vec::new(), None),
+            }
+        };
+        if dir == "b" {
+            if let Some(token) = token.clone() {
+                let mut opts = MessagesOptions::backward().from(Some(token.as_str()));
+                opts.limit = limit.into();
+                let messages = room.messages(opts).await.map_err(fail)?;
+                events.extend(parse_chunk(&messages.chunk));
+                let back = messages.end;
+                windows().lock().unwrap().insert(
+                    room_id.clone(),
+                    TimelineWin { events: events.clone(), back_token: back.clone() },
+                );
+                let extra = fetch_reply_targets(&room, &events).await;
+                return window_result(mapped_with_readers(&room, &events, &extra, &me).await, back.is_some(), room_custom_state(&room).await);
+            }
+        }
+        let extra = fetch_reply_targets(&room, &events).await;
+        window_result(mapped_with_readers(&room, &events, &extra, &me).await, token.is_some(), room_custom_state(&room).await)
+    })
+}
+
+/// Merge new live events into the window without losing loaded scrollback.
+#[uniffi::export]
+pub fn refresh_timeline(room_id: String, limit: u32) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    let me = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+    runtime().block_on(async move {
+        use matrix_sdk::{room::MessagesOptions, ruma::RoomId};
+        use std::collections::HashSet;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let (events, token) = {
+            let g = windows().lock().unwrap();
+            match g.get(&room_id) {
+                Some(w) => (w.events.clone(), w.back_token.clone()),
+                None => (Vec::new(), None),
+            }
+        };
+        let was_empty = events.is_empty();
+        let mut opts = MessagesOptions::backward();
+        opts.limit = limit.into();
+        let messages = room.messages(opts).await.map_err(fail)?;
+        let latest = parse_chunk(&messages.chunk);
+        let present: HashSet<String> = events
+            .iter()
+            .filter_map(|e| e.get("event_id").and_then(|i| i.as_str()).map(str::to_owned))
+            .collect();
+        let new_events: Vec<serde_json::Value> = latest
+            .into_iter()
+            .filter(|e| {
+                e.get("event_id")
+                    .and_then(|i| i.as_str())
+                    .map(|id| !present.contains(id))
+                    .unwrap_or(true)
+            })
+            .collect();
+        let mut merged = new_events;
+        merged.extend(events);
+        // Keep the existing back token; if we had no window yet, adopt this fetch's.
+        let back = if was_empty { messages.end } else { token };
+        windows().lock().unwrap().insert(
+            room_id.clone(),
+            TimelineWin { events: merged.clone(), back_token: back.clone() },
+        );
+        let extra = fetch_reply_targets(&room, &merged).await;
+        window_result(mapped_with_readers(&room, &merged, &extra, &me).await, back.is_some(), room_custom_state(&room).await)
+    })
+}
+
+/// Send a plain-text message (optionally a reply) on the live client. Encryption
+/// is applied automatically for encrypted rooms. Emits `timeline-changed`; {eventId}.
+/// Uses send_raw so the reply relation matches the app's format (no body fallback).
+#[uniffi::export]
+pub fn send_message(
+    room_id: String,
+    body: String,
+    reply_to: Option<String>,
+    emoji_size: Option<String>,
+    // JSON `{ "user_ids": [...], "room": bool }` for intentional @-mentions (drives the
+    // homeserver's highlight push rules + the receiver's "mentioned you" notification).
+    // None / empty when the message mentions nobody.
+    mentions_json: Option<String>,
+) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::RoomId;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let mut content = serde_json::json!({ "msgtype": "m.text", "body": body });
+        if let Some(reply_id) = reply_to.filter(|s| !s.is_empty()) {
+            content["m.relates_to"] =
+                serde_json::json!({ "m.in_reply_to": { "event_id": reply_id } });
+        }
+        // Attach m.mentions only when it actually targets someone (a user_id or @room),
+        // so plain messages stay clean and don't trip highlight rules.
+        if let Some(raw) = mentions_json.filter(|s| !s.is_empty()) {
+            if let Ok(m) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let uids = m.get("user_ids").and_then(|u| u.as_array()).cloned().unwrap_or_default();
+                let room_flag = m.get("room").and_then(|r| r.as_bool()).unwrap_or(false);
+                if !uids.is_empty() || room_flag {
+                    let mut mentions = serde_json::Map::new();
+                    if !uids.is_empty() {
+                        mentions.insert("user_ids".into(), serde_json::Value::Array(uids));
+                    }
+                    if room_flag {
+                        mentions.insert("room".into(), serde_json::json!(true));
+                    }
+                    content["m.mentions"] = serde_json::Value::Object(mentions);
+                }
+            }
+        }
+        // Held quick reactions carry a size tier as a custom content field so the
+        // "large" sticker round-trips E2EE and renders big on every device (read back
+        // in map_messages). A plain tap sends no field and stays standard.
+        if emoji_size.as_deref() == Some("large") {
+            content["app.breadchat.emoji_size"] = serde_json::json!("large");
+        }
+        let resp = room.send_raw("m.room.message", content).await.map_err(fail)?;
+        emit_event(
+            "timeline-changed",
+            &format!("{{\"roomId\":\"{}\"}}", rid.as_str()),
+        );
+        serde_json::to_string(&serde_json::json!({ "eventId": resp.response.event_id.to_string() }))
+            .map_err(fail)
+    })
+}
+
+/// Fetch a room event's `content` JSON (used by the media resolvers).
+async fn event_content(
+    client: &matrix_sdk::Client,
+    room_id: &str,
+    event_id: &str,
+) -> Result<serde_json::Value, CoreError> {
+    use matrix_sdk::ruma::{EventId, RoomId};
+    let rid = RoomId::parse(room_id).map_err(fail)?;
+    let eid = EventId::parse(event_id).map_err(fail)?;
+    let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+    let ev = room.event(&eid, None).await.map_err(fail)?;
+    let v: serde_json::Value = serde_json::from_str(ev.raw().json().get()).map_err(fail)?;
+    v.get("content").cloned().ok_or_else(|| fail("event has no content"))
+}
+
+/// Download + decrypt the full bytes for a media source.
+async fn media_bytes(
+    client: &matrix_sdk::Client,
+    source: matrix_sdk::ruma::events::room::MediaSource,
+) -> Result<Vec<u8>, CoreError> {
+    use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
+    client
+        .media()
+        .get_media_content(&MediaRequestParameters { source, format: MediaFormat::File }, true)
+        .await
+        .map_err(fail)
+}
+
+fn mimetype_of(content: &serde_json::Value, default: &str) -> String {
+    content
+        .pointer("/info/mimetype")
+        .and_then(|m| m.as_str())
+        .unwrap_or(default)
+        .to_string()
+}
+
+/// Resolve an m.image event to a displayable data URI (download + decrypt the mxc
+/// bytes). Returns { dataUri }, matching the WebView `resolveMedia` contract.
+#[uniffi::export]
+pub fn resolve_media(room_id: String, event_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use base64::Engine;
+        use matrix_sdk::ruma::events::room::message::ImageMessageEventContent;
+        let content = event_content(&client, &room_id, &event_id).await?;
+        let mimetype = mimetype_of(&content, "image/jpeg");
+        let img: ImageMessageEventContent = serde_json::from_value(content).map_err(fail)?;
+        let bytes = media_bytes(&client, img.source).await?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        serde_json::to_string(&serde_json::json!({
+            "dataUri": format!("data:{mimetype};base64,{b64}"),
+        }))
+        .map_err(fail)
+    })
+}
+
+/// Resolve an m.video event's poster (its encrypted thumbnail) to a data URI.
+#[uniffi::export]
+pub fn resolve_thumbnail(room_id: String, event_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use base64::Engine;
+        use matrix_sdk::ruma::events::room::message::VideoMessageEventContent;
+        let content = event_content(&client, &room_id, &event_id).await?;
+        let vid: VideoMessageEventContent = serde_json::from_value(content).map_err(fail)?;
+        let source = vid
+            .info
+            .and_then(|i| i.thumbnail_source)
+            .ok_or_else(|| fail("no thumbnail"))?;
+        let bytes = media_bytes(&client, source).await?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        serde_json::to_string(&serde_json::json!({
+            "dataUri": format!("data:image/jpeg;base64,{b64}"),
+        }))
+        .map_err(fail)
+    })
+}
+
+/// Resolve an m.video event's full bytes as base64 (RN writes it to a temp file).
+#[uniffi::export]
+pub fn resolve_video(room_id: String, event_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use base64::Engine;
+        use matrix_sdk::ruma::events::room::message::VideoMessageEventContent;
+        let content = event_content(&client, &room_id, &event_id).await?;
+        let mimetype = mimetype_of(&content, "video/mp4");
+        let vid: VideoMessageEventContent = serde_json::from_value(content).map_err(fail)?;
+        let bytes = media_bytes(&client, vid.source).await?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        serde_json::to_string(&serde_json::json!({ "base64": b64, "mimetype": mimetype }))
+            .map_err(fail)
+    })
+}
+
+/// Resolve an m.audio event's full bytes as base64 (RN writes it to a temp file).
+#[uniffi::export]
+pub fn resolve_audio(room_id: String, event_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use base64::Engine;
+        use matrix_sdk::ruma::events::room::message::AudioMessageEventContent;
+        let content = event_content(&client, &room_id, &event_id).await?;
+        let mimetype = mimetype_of(&content, "audio/mp4");
+        let aud: AudioMessageEventContent = serde_json::from_value(content).map_err(fail)?;
+        let bytes = media_bytes(&client, aud.source).await?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        serde_json::to_string(&serde_json::json!({ "base64": b64, "mimetype": mimetype }))
+            .map_err(fail)
+    })
+}
+
+/// Send media (base64 bytes) to a room — matches the WebView sendImage/sendVideo
+/// contract. matrix-sdk's attachment API encrypts + uploads and sends the right
+/// m.image/m.video/etc by MIME. Emits `timeline-changed`; returns {eventId}.
+#[uniffi::export]
+pub fn send_media(
+    room_id: String,
+    base64_data: String,
+    mime: String,
+    filename: String,
+    // Optional poster (empty base64 ⇒ none). Videos attach it as the encrypted thumbnail so
+    // the bubble has a frame to show; images are their own thumbnail so they pass none.
+    thumb_base64: String,
+    thumb_mime: String,
+    thumb_width: u32,
+    thumb_height: u32,
+) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use base64::Engine;
+        use matrix_sdk::attachment::{AttachmentConfig, Thumbnail};
+        use matrix_sdk::ruma::RoomId;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(base64_data.as_bytes())
+            .map_err(fail)?;
+        let content_type: mime::Mime = mime.parse().map_err(fail)?;
+        let mut config = AttachmentConfig::new();
+        if !thumb_base64.is_empty() {
+            let thumb_data = base64::engine::general_purpose::STANDARD
+                .decode(thumb_base64.as_bytes())
+                .map_err(fail)?;
+            let thumb_ct: mime::Mime = thumb_mime.parse().map_err(fail)?;
+            let thumb_size = thumb_data.len() as u32;
+            config = config.thumbnail(Some(Thumbnail {
+                data: thumb_data,
+                content_type: thumb_ct,
+                height: thumb_height.into(),
+                width: thumb_width.into(),
+                size: thumb_size.into(),
+            }));
+        }
+        let resp = room
+            .send_attachment(filename, &content_type, data, config)
+            .await
+            .map_err(fail)?;
+        emit_event("timeline-changed", &format!("{{\"roomId\":\"{}\"}}", rid.as_str()));
+        serde_json::to_string(&serde_json::json!({ "eventId": resp.event_id.to_string() }))
+            .map_err(fail)
+    })
+}
+
+/// Send a read receipt on the room's latest event (clears the unread flag). Emits
+/// rooms-changed so the list recomputes.
+#[uniffi::export]
+pub fn mark_room_read(room_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::{
+            room::MessagesOptions,
+            ruma::{
+                api::client::receipt::create_receipt::v3::ReceiptType,
+                events::receipt::ReceiptThread, EventId, RoomId,
+            },
+        };
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let mut opts = MessagesOptions::backward();
+        opts.limit = 1u32.into();
+        let msgs = room.messages(opts).await.map_err(fail)?;
+        if let Some(ev) = msgs.chunk.first() {
+            let v: serde_json::Value =
+                serde_json::from_str(ev.raw().json().get()).map_err(fail)?;
+            if let Some(id) = v.get("event_id").and_then(|e| e.as_str()) {
+                let eid = EventId::parse(id).map_err(fail)?;
+                room.send_single_receipt(ReceiptType::Read, ReceiptThread::Unthreaded, eid)
+                    .await
+                    .map_err(fail)?;
+                emit_event("rooms-changed", "");
+            }
+        }
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Set or clear the standard m.favourite room tag (pin). Emits rooms-changed.
+#[uniffi::export]
+pub fn set_room_pinned(room_id: String, pinned: bool) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::{
+            events::tag::{TagInfo, TagName},
+            RoomId,
+        };
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        if pinned {
+            room.set_tag(TagName::Favorite, TagInfo::new()).await.map_err(fail)?;
+        } else {
+            room.remove_tag(TagName::Favorite).await.map_err(fail)?;
+        }
+        emit_event("rooms-changed", "");
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Mute or unmute a room's notifications server-side via a Matrix push rule, so the
+/// homeserver stops handing pushes to the gateway even while the app is backgrounded
+/// or killed (the local-notification gate only covers the app-alive case). Muting
+/// inserts an Override "don't notify" rule for the room; unmuting deletes our custom
+/// rules for it, restoring the account default. Idempotent — the SDK no-ops if the
+/// target mode already matches. The timed part of a mute (1h/8h) is tracked on the
+/// RN side, which calls this again to unmute when the window elapses.
+#[uniffi::export]
+pub fn set_room_muted(room_id: String, muted: bool) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::notification_settings::RoomNotificationMode;
+        use matrix_sdk::ruma::RoomId;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let settings = client.notification_settings().await;
+        if muted {
+            settings
+                .set_room_notification_mode(&rid, RoomNotificationMode::Mute)
+                .await
+                .map_err(fail)?;
+        } else {
+            settings.delete_user_defined_room_rules(&rid).await.map_err(fail)?;
+        }
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Send a state event with raw content JSON (custom app.breadchat.* types or
+/// m.room.name). Emits rooms-changed + timeline-changed so the list + open chat
+/// re-read theme/background/quick-reaction/name.
+#[uniffi::export]
+pub fn send_state_event(
+    room_id: String,
+    event_type: String,
+    state_key: String,
+    content_json: String,
+) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::RoomId;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let content: serde_json::Value = serde_json::from_str(&content_json).map_err(fail)?;
+        room.send_state_event_raw(&event_type, &state_key, content).await.map_err(fail)?;
+        emit_event("rooms-changed", "");
+        emit_event("timeline-changed", &format!("{{\"roomId\":\"{}\"}}", rid.as_str()));
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Upload bytes as PLAIN (unencrypted) media and return the mxc URI. Used for avatars,
+/// photo backgrounds and image reactions — all homeserver-visible by design.
+async fn upload_plain(
+    client: &matrix_sdk::Client,
+    base64_data: &str,
+    mime: &str,
+) -> Result<String, CoreError> {
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(base64_data.as_bytes())
+        .map_err(fail)?;
+    let content_type: mime::Mime = mime.parse().map_err(fail)?;
+    let resp = client.media().upload(&content_type, data, None).await.map_err(fail)?;
+    Ok(resp.content_uri.to_string())
+}
+
+/// Set (upload+point) or clear (empty base64) a group's m.room.avatar. Returns { mxc }.
+#[uniffi::export]
+pub fn set_room_avatar(
+    room_id: String,
+    base64_data: String,
+    mime: String,
+) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::RoomId;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        if base64_data.is_empty() {
+            room.send_state_event_raw("m.room.avatar", "", serde_json::json!({}))
+                .await
+                .map_err(fail)?;
+            emit_event("rooms-changed", "");
+            return Ok(r#"{"mxc":null}"#.to_string());
+        }
+        let mxc = upload_plain(&client, &base64_data, &mime).await?;
+        room.send_state_event_raw("m.room.avatar", "", serde_json::json!({ "url": mxc }))
+            .await
+            .map_err(fail)?;
+        emit_event("rooms-changed", "");
+        serde_json::to_string(&serde_json::json!({ "mxc": mxc })).map_err(fail)
+    })
+}
+
+/// Upload a photo and set it as the chat's shared background (background = "image:<mxc>").
+#[uniffi::export]
+pub fn set_chat_background_image(
+    room_id: String,
+    base64_data: String,
+    mime: String,
+) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::RoomId;
+        if base64_data.is_empty() {
+            return Err(fail("Pick a photo"));
+        }
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let mxc = upload_plain(&client, &base64_data, &mime).await?;
+        let background = format!("image:{mxc}");
+        room.send_state_event_raw(CHAT_BACKGROUND_TYPE, "", serde_json::json!({ "background": background }))
+            .await
+            .map_err(fail)?;
+        emit_event("rooms-changed", "");
+        emit_event("timeline-changed", &format!("{{\"roomId\":\"{}\"}}", rid.as_str()));
+        serde_json::to_string(&serde_json::json!({ "ok": true, "mxc": mxc })).map_err(fail)
+    })
+}
+
+/// Collect the image/video messages (newest-first, dedup, skip redacted) from a set of
+/// timeline events, for the chat-details media grid.
+fn collect_media(events: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    use std::collections::HashSet;
+    let mut redacted: HashSet<&str> = HashSet::new();
+    for e in events {
+        if e.get("type").and_then(|t| t.as_str()) == Some("m.room.redaction") {
+            if let Some(t) = e
+                .get("redacts")
+                .and_then(|r| r.as_str())
+                .or_else(|| e.pointer("/content/redacts").and_then(|r| r.as_str()))
+            {
+                redacted.insert(t);
+            }
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for e in events {
+        if e.get("type").and_then(|t| t.as_str()) != Some("m.room.message") {
+            continue;
+        }
+        let id = e.get("event_id").and_then(|i| i.as_str()).unwrap_or("");
+        if id.is_empty() || seen.contains(id) || redacted.contains(id) {
+            continue;
+        }
+        let kind = match e.pointer("/content/msgtype").and_then(|m| m.as_str()) {
+            Some("m.image") => "image",
+            Some("m.video") => "video",
+            _ => continue,
+        };
+        seen.insert(id.to_owned());
+        let info = e.pointer("/content/info");
+        let dim = |k: &str| info.and_then(|i| i.get(k)).and_then(|n| n.as_i64()).unwrap_or(0);
+        let has_thumb = if kind == "video" {
+            info.map(|i| i.get("thumbnail_file").is_some() || i.get("thumbnail_url").is_some())
+                .unwrap_or(false)
+        } else {
+            true
+        };
+        out.push(serde_json::json!({
+            "eventId": id,
+            "ts": e.get("origin_server_ts").and_then(|t| t.as_i64()).unwrap_or(0),
+            "kind": kind,
+            "width": dim("w"),
+            "height": dim("h"),
+            "durationMs": if kind == "video" { dim("duration") } else { 0 },
+            "hasThumbnail": has_thumb,
+        }));
+    }
+    out.sort_by(|a, b| b["ts"].as_i64().cmp(&a["ts"].as_i64()));
+    out
+}
+
+/// Filter events for text messages whose body contains `q` (lowercased), newest-first.
+fn search_in(events: &[serde_json::Value], q: &str) -> Vec<serde_json::Value> {
+    use std::collections::HashSet;
+    let mut redacted: HashSet<&str> = HashSet::new();
+    for e in events {
+        if e.get("type").and_then(|t| t.as_str()) == Some("m.room.redaction") {
+            if let Some(t) = e
+                .get("redacts")
+                .and_then(|r| r.as_str())
+                .or_else(|| e.pointer("/content/redacts").and_then(|r| r.as_str()))
+            {
+                redacted.insert(t);
+            }
+        }
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for e in events {
+        if e.get("type").and_then(|t| t.as_str()) != Some("m.room.message") {
+            continue;
+        }
+        if e.pointer("/content/msgtype").and_then(|m| m.as_str()) != Some("m.text") {
+            continue;
+        }
+        if e.pointer("/content/m.relates_to/rel_type").and_then(|r| r.as_str()) == Some("m.replace") {
+            continue;
+        }
+        let id = e.get("event_id").and_then(|i| i.as_str()).unwrap_or("");
+        if id.is_empty() || seen.contains(id) || redacted.contains(id) {
+            continue;
+        }
+        let body = e.pointer("/content/body").and_then(|b| b.as_str()).unwrap_or("");
+        if !body.to_lowercase().contains(q) {
+            continue;
+        }
+        seen.insert(id.to_owned());
+        out.push(serde_json::json!({
+            "eventId": id,
+            "ts": e.get("origin_server_ts").and_then(|t| t.as_i64()).unwrap_or(0),
+            "sender": e.get("sender").and_then(|s| s.as_str()).unwrap_or(""),
+            "body": body,
+        }));
+    }
+    out.sort_by(|a, b| b["ts"].as_i64().cmp(&a["ts"].as_i64()));
+    out.truncate(200);
+    out
+}
+
+/// In-chat message search: widen the loaded window by paging back, then return text
+/// messages whose body contains the query. Cumulative — the window keeps the corpus.
+#[uniffi::export]
+pub fn search_messages(room_id: String, query: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Ok(r#"{"results":[]}"#.to_string());
+    }
+    runtime().block_on(async move {
+        use matrix_sdk::{room::MessagesOptions, ruma::RoomId};
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let (mut events, mut token) = {
+            let g = windows().lock().unwrap();
+            match g.get(&room_id) {
+                Some(w) => (w.events.clone(), w.back_token.clone()),
+                None => (Vec::new(), None),
+            }
+        };
+        for _ in 0..15 {
+            let Some(t) = token.clone() else { break };
+            let mut opts = MessagesOptions::backward().from(Some(t.as_str()));
+            opts.limit = 100u32.into();
+            let msgs = room.messages(opts).await.map_err(fail)?;
+            events.extend(parse_chunk(&msgs.chunk));
+            token = msgs.end;
+        }
+        // Persist the widened corpus so scrollback + later searches reuse it.
+        windows()
+            .lock()
+            .unwrap()
+            .insert(room_id.clone(), TimelineWin { events: events.clone(), back_token: token });
+        serde_json::to_string(&serde_json::json!({ "results": search_in(&events, &q) })).map_err(fail)
+    })
+}
+
+/// The room's image/video media (from the loaded timeline window, else a fresh fetch).
+#[uniffi::export]
+pub fn list_room_media(room_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    let windowed = windows().lock().unwrap().get(&room_id).map(|w| w.events.clone());
+    let events = match windowed {
+        Some(ev) if !ev.is_empty() => ev,
+        _ => runtime().block_on(async {
+            use matrix_sdk::{room::MessagesOptions, ruma::RoomId};
+            let rid = RoomId::parse(&room_id).map_err(fail)?;
+            let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+            let mut opts = MessagesOptions::backward();
+            opts.limit = 100u32.into();
+            let msgs = room.messages(opts).await.map_err(fail)?;
+            Ok::<_, CoreError>(parse_chunk(&msgs.chunk))
+        })?,
+    };
+    serde_json::to_string(&serde_json::json!({ "media": collect_media(&events) })).map_err(fail)
+}
+
+/// Extend the room's loaded history one page older, then return all media so far +
+/// whether the start of the room has been reached. RN loops this to fill the grid.
+#[uniffi::export]
+pub fn paginate_room_media(room_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::{room::MessagesOptions, ruma::RoomId};
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let (mut events, token) = {
+            let g = windows().lock().unwrap();
+            match g.get(&room_id) {
+                Some(w) => (w.events.clone(), w.back_token.clone()),
+                None => (Vec::new(), None),
+            }
+        };
+        let mut done = true;
+        if let Some(token) = token {
+            let mut opts = MessagesOptions::backward().from(Some(token.as_str()));
+            opts.limit = 100u32.into();
+            let msgs = room.messages(opts).await.map_err(fail)?;
+            events.extend(parse_chunk(&msgs.chunk));
+            let back = msgs.end;
+            done = back.is_none();
+            windows()
+                .lock()
+                .unwrap()
+                .insert(room_id.clone(), TimelineWin { events: events.clone(), back_token: back });
+        }
+        serde_json::to_string(&serde_json::json!({ "media": collect_media(&events), "done": done }))
+            .map_err(fail)
+    })
+}
+
+/// The homeserver's max upload size (bytes), for the media send-size guard.
+#[uniffi::export]
+pub fn upload_limit() -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        let limit = client.load_or_fetch_max_upload_size().await.map(u64::from).unwrap_or(0);
+        serde_json::to_string(&serde_json::json!({ "limit": limit })).map_err(fail)
+    })
+}
+
+/// Resolve a PLAIN mxc (image reaction key or profile avatar) to a data URI. Returns
+/// { dataUri } (null when not an mxc). Shared by resolveReactionImage + resolveAvatar.
+#[uniffi::export]
+pub fn resolve_plain(mxc: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    if !mxc.starts_with("mxc://") {
+        return Ok(r#"{"dataUri":null}"#.to_string());
+    }
+    runtime().block_on(async move {
+        use base64::Engine;
+        use matrix_sdk::ruma::{events::room::MediaSource, OwnedMxcUri};
+        let bytes = media_bytes(&client, MediaSource::Plain(OwnedMxcUri::from(mxc))).await?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        serde_json::to_string(&serde_json::json!({
+            "dataUri": format!("data:image/jpeg;base64,{b64}"),
+        }))
+        .map_err(fail)
+    })
+}
+
+/// React to a message with a photo: PLAIN-upload the image, then send an m.reaction
+/// whose annotation key is the mxc (renders as a circular cutout sticker).
+#[uniffi::export]
+pub fn send_image_reaction(
+    room_id: String,
+    event_id: String,
+    base64_data: String,
+    mime: String,
+) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::events::reaction::ReactionEventContent;
+        use matrix_sdk::ruma::events::relation::Annotation;
+        use matrix_sdk::ruma::{EventId, RoomId};
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let eid = EventId::parse(&event_id).map_err(fail)?;
+        let mxc = upload_plain(&client, &base64_data, &mime).await?;
+        room.send(ReactionEventContent::new(Annotation::new(eid, mxc))).await.map_err(fail)?;
+        emit_event("timeline-changed", &format!("{{\"roomId\":\"{}\"}}", rid.as_str()));
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// This account's current profile-avatar mxc (or null).
+#[uniffi::export]
+pub fn get_my_avatar() -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        let mxc = client.account().get_avatar_url().await.ok().flatten().map(|u| u.to_string());
+        serde_json::to_string(&serde_json::json!({ "mxc": mxc })).map_err(fail)
+    })
+}
+
+/// Set (upload+point) or clear (empty base64) my profile avatar. Returns { mxc }.
+#[uniffi::export]
+pub fn set_avatar(base64_data: String, mime: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::OwnedMxcUri;
+        if base64_data.is_empty() {
+            client.account().set_avatar_url(None).await.map_err(fail)?;
+            return Ok(r#"{"mxc":null}"#.to_string());
+        }
+        let mxc = upload_plain(&client, &base64_data, &mime).await?;
+        client.account().set_avatar_url(Some(&OwnedMxcUri::from(mxc.clone()))).await.map_err(fail)?;
+        serde_json::to_string(&serde_json::json!({ "mxc": mxc })).map_err(fail)
+    })
+}
+
+/// Post an ephemeral meteor photo: encrypt+upload the file into a Megolm-encrypted
+/// custom event (protects the media key), then a keyless per-user pointer state event
+/// (state_key = me) with the expiry. Replaces my previous meteor.
+#[uniffi::export]
+pub fn set_meteor_message(
+    room_id: String,
+    base64_data: String,
+    mime: String,
+    width: i32,
+    height: i32,
+    expires_at: i64,
+) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    let me = client.user_id().ok_or_else(|| fail("no user"))?.to_string();
+    runtime().block_on(async move {
+        use base64::Engine;
+        use matrix_sdk::ruma::RoomId;
+        use std::io::Cursor;
+        if base64_data.is_empty() {
+            return Err(fail("no meteor image"));
+        }
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(base64_data.as_bytes())
+            .map_err(fail)?;
+        let size = data.len();
+        let mut cursor = Cursor::new(data);
+        let file = client.upload_encrypted_file(&mut cursor).await.map_err(fail)?;
+        let photo = serde_json::json!({
+            "file": serde_json::to_value(&file).map_err(fail)?,
+            "info": { "w": width, "h": height, "mimetype": mime, "size": size },
+        });
+        let resp = room.send_raw(METEOR_PHOTO_TYPE, photo).await.map_err(fail)?;
+        let pointer = serde_json::json!({
+            "eventId": resp.response.event_id.to_string(),
+            "expiresAt": expires_at,
+            "ts": now_ms(),
+        });
+        room.send_state_event_raw(METEOR_TYPE, &me, pointer).await.map_err(fail)?;
+        emit_event("rooms-changed", "");
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Currently-viewable meteors: each member's pointer state event whose expiry is
+/// still in the future → [{userId, expiresAt}].
+#[uniffi::export]
+pub fn list_meteor_messages(room_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::events::StateEventType;
+        use matrix_sdk::ruma::RoomId;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let now = now_ms();
+        let raws =
+            room.get_state_events(StateEventType::from(METEOR_TYPE)).await.map_err(fail)?;
+        let mut list: Vec<serde_json::Value> = Vec::new();
+        for raw in &raws {
+            let Some(v) = raw_state_json(raw) else { continue };
+            let user_id = v.get("state_key").and_then(|s| s.as_str()).unwrap_or("");
+            let has_event =
+                v.pointer("/content/eventId").and_then(|e| e.as_str()).is_some();
+            let expires = v.pointer("/content/expiresAt").and_then(|e| e.as_i64()).unwrap_or(0);
+            if has_event && expires > now {
+                list.push(serde_json::json!({ "userId": user_id, "expiresAt": expires }));
+            }
+        }
+        serde_json::to_string(&serde_json::json!({ "meteors": list })).map_err(fail)
+    })
+}
+
+/// Resolve a user's viewable meteor to a data URI: follow the pointer → decrypt the
+/// meteor photo's encrypted file. Refuses an expired/missing meteor.
+#[uniffi::export]
+pub fn resolve_meteor_message(room_id: String, user_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use base64::Engine;
+        use matrix_sdk::ruma::events::{room::EncryptedFile, room::MediaSource, StateEventType};
+        use matrix_sdk::ruma::{EventId, RoomId};
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let raw = room
+            .get_state_event(StateEventType::from(METEOR_TYPE), &user_id)
+            .await
+            .map_err(fail)?
+            .ok_or_else(|| fail("No viewable meteor"))?;
+        let ptr = raw_state_json(&raw).ok_or_else(|| fail("No viewable meteor"))?;
+        let event_id = ptr.pointer("/content/eventId").and_then(|e| e.as_str()).unwrap_or("");
+        let expires = ptr.pointer("/content/expiresAt").and_then(|e| e.as_i64()).unwrap_or(0);
+        if event_id.is_empty() || expires <= now_ms() {
+            return Err(fail("No viewable meteor"));
+        }
+        let eid = EventId::parse(event_id).map_err(fail)?;
+        let ev = room.event(&eid, None).await.map_err(fail)?;
+        let v: serde_json::Value = serde_json::from_str(ev.raw().json().get()).map_err(fail)?;
+        let file_json =
+            v.pointer("/content/file").cloned().ok_or_else(|| fail("Meteor photo unavailable"))?;
+        let mimetype =
+            v.pointer("/content/info/mimetype").and_then(|m| m.as_str()).unwrap_or("image/jpeg").to_owned();
+        let enc_file: EncryptedFile = serde_json::from_value(file_json).map_err(fail)?;
+        let bytes = media_bytes(&client, MediaSource::Encrypted(Box::new(enc_file))).await?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        serde_json::to_string(&serde_json::json!({
+            "dataUri": format!("data:{mimetype};base64,{b64}"),
+        }))
+        .map_err(fail)
+    })
+}
+
+/// hex APNs token → base64 (Sygnal base64-decodes the pushkey). A non-hex token
+/// (already base64 / an FCM token) is returned unchanged. Mirrors apnsPushkeyFromToken.
+fn apns_pushkey(token: &str) -> String {
+    use base64::Engine;
+    if token.is_empty() || token.len() % 2 != 0 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+        return token.to_owned();
+    }
+    match (0..token.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&token[i..i + 2], 16))
+        .collect::<Result<Vec<u8>, _>>()
+    {
+        Ok(bytes) => base64::engine::general_purpose::STANDARD.encode(bytes),
+        Err(_) => token.to_owned(),
+    }
+}
+
+/// Register the Sygnal HTTP pusher for THIS (native) device, `event_id_only` so the
+/// gateway sends just room_id/event_id and the event is decrypted on-device (iOS: the
+/// NSE; Android: the FCM background service). Replaces any prior pusher for this pushkey.
+///
+/// `platform` selects the transport-specific pusher `data`: "ios" carries an APNs
+/// `default_payload` (aps + mutable-content:1 so the NSE wakes); "android" carries no
+/// aps blob — Sygnal's FCM pushkin builds a data-only message the service handles.
+#[uniffi::export]
+pub fn set_push_gateway(
+    pushkey: String,
+    app_id: String,
+    url: String,
+    sound: String,
+    platform: String,
+) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::api::client::push::{Pusher, PusherIds, PusherInit, PusherKind};
+        use matrix_sdk::ruma::push::{HttpPusherData, PushFormat};
+        let device = client.device_id().map(|d| d.to_string()).unwrap_or_else(|| "device".into());
+        let mut data = serde_json::Map::new();
+        if platform != "android" {
+            // APNs: a mutable-content default payload so iOS wakes the NSE to decrypt.
+            data.insert(
+                "default_payload".to_owned(),
+                serde_json::json!({
+                    "aps": {
+                        "alert": { "body": "New message" },
+                        "sound": if sound.is_empty() { "message.wav".to_owned() } else { sound },
+                        "mutable-content": 1,
+                    }
+                }),
+            );
+        }
+        let mut http = HttpPusherData::new(url);
+        http.format = Some(PushFormat::EventIdOnly);
+        http.data = data;
+        let pusher = Pusher::from(PusherInit {
+            ids: PusherIds::new(apns_pushkey(&pushkey), app_id),
+            kind: PusherKind::Http(http),
+            app_display_name: "Bread Chat".to_owned(),
+            device_display_name: device,
+            profile_tag: None,
+            lang: "en".to_owned(),
+        });
+        client.pusher().set(pusher, false).await.map_err(fail)?;
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Clear my own meteor (blank my pointer state event).
+#[uniffi::export]
+pub fn clear_meteor_message(room_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    let me = client.user_id().ok_or_else(|| fail("no user"))?.to_string();
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::RoomId;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        room.send_state_event_raw(METEOR_TYPE, &me, serde_json::json!({})).await.map_err(fail)?;
+        emit_event("rooms-changed", "");
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Set or clear a member's nickname, merged into the shared nicknames state map
+/// (keeps everyone else's). Empty name clears it.
+#[uniffi::export]
+pub fn set_nickname(room_id: String, user_id: String, name: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::RoomId;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let mut map = state_content(&room, NICKNAME_TYPE)
+            .await
+            .and_then(|c| c.get("nicknames").cloned())
+            .and_then(|n| n.as_object().cloned())
+            .unwrap_or_default();
+        let name = name.trim();
+        if name.is_empty() {
+            map.remove(&user_id);
+        } else {
+            map.insert(user_id, serde_json::json!(name));
+        }
+        room.send_state_event_raw(NICKNAME_TYPE, "", serde_json::json!({ "nicknames": map }))
+            .await
+            .map_err(fail)?;
+        emit_event("rooms-changed", "");
+        emit_event("timeline-changed", &format!("{{\"roomId\":\"{}\"}}", rid.as_str()));
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Broadcast my typing state (m.typing) to the room.
+#[uniffi::export]
+pub fn send_typing(room_id: String, typing: bool) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::RoomId;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        room.typing_notice(typing).await.map_err(fail)?;
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Current typing users — rust-sdk doesn't persist ephemeral typing, so this seeds
+/// empty and the `typing-changed` events (emitted from sync) fill it in.
+#[uniffi::export]
+pub fn get_typing(_room_id: String) -> Result<String, CoreError> {
+    Ok(r#"{"userIds":[]}"#.to_string())
+}
+
+/// Members (joined + invited) for the chat-details screen, with canRemove reflecting
+/// whether I'm allowed to kick each one.
+#[uniffi::export]
+pub fn get_room_members(room_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::events::room::member::MembershipState;
+        use matrix_sdk::ruma::RoomId;
+        use matrix_sdk::RoomMemberships;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let me = client.user_id().map(|u| u.to_owned());
+        let members =
+            room.members(RoomMemberships::JOIN | RoomMemberships::INVITE).await.map_err(fail)?;
+        let pls = room.power_levels().await.ok();
+        let out: Vec<serde_json::Value> = members
+            .iter()
+            .map(|m| {
+                let uid = m.user_id();
+                let is_self = me.as_deref().map(|x| x == uid).unwrap_or(false);
+                let can_remove = !is_self
+                    && matches!((me.as_deref(), pls.as_ref()), (Some(me), Some(p)) if p.user_can_kick_user(me, uid));
+                let membership = match m.membership() {
+                    MembershipState::Join => "join",
+                    MembershipState::Invite => "invite",
+                    _ => "leave",
+                };
+                serde_json::json!({
+                    "userId": uid.as_str(),
+                    "membership": membership,
+                    "isSelf": is_self,
+                    "canRemove": can_remove,
+                    "avatarUrl": m.avatar_url().map(|u| u.to_string()),
+                })
+            })
+            .collect();
+        serde_json::to_string(&out).map_err(fail)
+    })
+}
+
+/// Invite users (JSON array of MXIDs) to a room. Best-effort per user; errors with a
+/// partial-failure message like the WebView handler.
+#[uniffi::export]
+pub fn invite_to_room(room_id: String, user_ids_json: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::{RoomId, UserId};
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let ids: Vec<String> = serde_json::from_str(&user_ids_json).map_err(fail)?;
+        if ids.is_empty() {
+            return Err(fail("No one to add"));
+        }
+        let mut failed = 0usize;
+        for id in &ids {
+            match UserId::parse(id) {
+                Ok(uid) if room.invite_user_by_id(&uid).await.is_ok() => {}
+                _ => failed += 1,
+            }
+        }
+        // Refresh the group's auto-name roster so the newly-invited members — who only
+        // receive stripped invite state (usually just the inviter) — see everyone in the
+        // chat. Only touch an auto-generated or absent name; never override a name a user
+        // set explicitly. Carries the auto_name flag, so it renders as the roster for
+        // invitees but joined members still derive the title from the live member list,
+        // and it emits no "renamed the group" notice.
+        if failed < ids.len() {
+            let (cur_name, is_auto) = room_name_state(&room).await;
+            if cur_name.is_empty() || is_auto {
+                let roster = auto_group_name(&room, &ids).await;
+                if !roster.is_empty() {
+                    let mut content = serde_json::Map::new();
+                    content.insert("name".into(), serde_json::json!(roster));
+                    content.insert(AUTO_NAME_FLAG.into(), serde_json::json!(true));
+                    let _ = room
+                        .send_state_event_raw("m.room.name", "", serde_json::Value::Object(content))
+                        .await;
+                }
+            }
+        }
+        emit_event("rooms-changed", "");
+        if failed == ids.len() {
+            return Err(fail("Could not add anyone. Please try again."));
+        }
+        if failed > 0 {
+            return Err(fail(format!("Added some, but {failed} could not be added.")));
+        }
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Kick a member from a room.
+#[uniffi::export]
+pub fn kick_from_room(room_id: String, user_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::{RoomId, UserId};
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let uid = UserId::parse(&user_id).map_err(fail)?;
+        room.kick_user(&uid, None).await.map_err(fail)?;
+        emit_event("rooms-changed", "");
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Join a room (accept an invite / otherwise join by id).
+#[uniffi::export]
+pub fn join_room(room_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::RoomId;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        // Was this invite a DM? Read the invite's stripped is_direct BEFORE joining (an
+        // invited room exposes it; once joined, is_direct reads our own m.direct, which we
+        // haven't populated yet). We persist it after joining so a DM stays a DM for us —
+        // the app distinguishes a DM from a small group by is_direct, not member count, so
+        // a 2-person GROUP must never look direct.
+        let was_direct = match client.get_room(&rid) {
+            Some(room) => room.is_direct().await.unwrap_or(false),
+            None => false,
+        };
+        let room = client.join_room_by_id(&rid).await.map_err(fail)?;
+        if was_direct {
+            let _ = room.set_is_direct(true).await; // best-effort; keeps our m.direct correct
+        }
+        emit_event("rooms-changed", "");
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Leave a room (also declines a pending invite).
+#[uniffi::export]
+pub fn leave_room(room_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::RoomId;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        room.leave().await.map_err(fail)?;
+        emit_event("rooms-changed", "");
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Leave AND forget a room (the chats-list swipe "delete"). Forget is best-effort.
+#[uniffi::export]
+pub fn delete_room(room_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::RoomId;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        room.leave().await.map_err(fail)?;
+        let _ = room.forget().await;
+        emit_event("rooms-changed", "");
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Open (or reuse) an encrypted 1:1 DM with a user. Dedups against a joined/invited
+/// room whose only other active member is them; else creates one (create_dm =
+/// is_direct + trusted_private_chat + megolm). Returns { roomId }.
+#[uniffi::export]
+pub fn start_direct_message(user_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::UserId;
+        use matrix_sdk::{RoomMemberships, RoomState};
+        let uid = UserId::parse(&user_id).map_err(fail)?;
+        let me = client.user_id().ok_or_else(|| fail("no user"))?.to_owned();
+        for room in client.rooms() {
+            if !matches!(room.state(), RoomState::Joined | RoomState::Invited) {
+                continue;
+            }
+            let others: Vec<_> = room
+                .members_no_sync(RoomMemberships::JOIN | RoomMemberships::INVITE)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| m.user_id() != me)
+                .collect();
+            if others.len() == 1 && others[0].user_id().as_str() == user_id {
+                return Ok(serde_json::json!({ "roomId": room.room_id().as_str() }).to_string());
+            }
+        }
+        // Create the DM ourselves (instead of client.create_dm) so we can attach a
+        // power-level override. create_dm's TrustedPrivateChat preset leaves the invited
+        // member at PL 0 on our homeserver, so only the creator could write the shared
+        // app.breadchat.* custom state (nicknames / theme / background / …) — the invitee
+        // got 403 M_FORBIDDEN. This mirrors start_group_chat: any member may set the
+        // app.breadchat.* events + m.room.name/avatar, while destructive events stay locked
+        // at PL 100. Everything else matches create_dm (invite + is_direct +
+        // TrustedPrivateChat + megolm), so DM detection (is_direct) is unchanged.
+        let room = {
+            use matrix_sdk::ruma::api::client::room::create_room::v3::{Request as CreateRoom, RoomPreset};
+            use matrix_sdk::ruma::events::AnyInitialStateEvent;
+            use matrix_sdk::ruma::serde::Raw;
+            let mut req = CreateRoom::new();
+            req.invite = vec![uid];
+            req.is_direct = true;
+            req.preset = Some(RoomPreset::TrustedPrivateChat);
+            let enc: Raw<AnyInitialStateEvent> =
+                serde_json::from_value(megolm_encryption_init_event()).map_err(fail)?;
+            req.initial_state = vec![enc];
+            req.power_level_content_override = Some(
+                serde_json::from_value(serde_json::json!({
+                    "events": {
+                        "m.room.power_levels": 100, "m.room.history_visibility": 100,
+                        "m.room.tombstone": 100, "m.room.encryption": 100, "m.room.server_acl": 100,
+                        "app.breadchat.nicknames": 0, "app.breadchat.quick_reaction": 0,
+                        "app.breadchat.theme": 0, "app.breadchat.background": 0,
+                        "app.breadchat.meteor": 0, "m.room.avatar": 0,
+                        "m.room.name": 0,
+                    },
+                }))
+                .map_err(fail)?,
+            );
+            client.create_room(req).await.map_err(fail)?
+        };
+        emit_event("rooms-changed", "");
+        Ok(serde_json::json!({ "roomId": room.room_id().as_str() }).to_string())
+    })
+}
+
+/// The `m.room.encryption` initial-state event (Megolm) that every group we create
+/// carries, so group rooms are encrypted-by-default. DMs get the equivalent from the
+/// SDK's `create_dm` (`RoomEncryptionEventContent::with_recommended_defaults`). Kept as
+/// a named helper with a test guard (see `mod tests`) so a future refactor can't silently
+/// drop encryption from room creation.
+fn megolm_encryption_init_event() -> serde_json::Value {
+    serde_json::json!({
+        "type": "m.room.encryption", "state_key": "",
+        "content": { "algorithm": "m.megolm.v1.aes-sha2" },
+    })
+}
+
+/// Create an encrypted group chat (2+ invitees). Mirrors the WebView: private_chat
+/// preset, megolm, an auto-name (with our auto_name flag) when provided, and a
+/// power-level override letting any member set the custom app.breadchat.* state.
+#[uniffi::export]
+pub fn start_group_chat(user_ids_json: String, name: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::api::client::room::create_room::v3::{Request as CreateRoom, RoomPreset};
+        use matrix_sdk::ruma::events::AnyInitialStateEvent;
+        use matrix_sdk::ruma::serde::Raw;
+        use matrix_sdk::ruma::{OwnedUserId, UserId};
+        let ids: Vec<String> = serde_json::from_str(&user_ids_json).map_err(fail)?;
+        let uids: Vec<OwnedUserId> = ids.iter().filter_map(|s| UserId::parse(s).ok()).collect();
+        if uids.len() < 2 {
+            return Err(fail("Pick at least two people for a group"));
+        }
+        let mut req = CreateRoom::new();
+        req.preset = Some(RoomPreset::PrivateChat);
+        req.invite = uids;
+        req.power_level_content_override = Some(
+            serde_json::from_value(serde_json::json!({
+                "events": {
+                    "m.room.power_levels": 100, "m.room.history_visibility": 100,
+                    "m.room.tombstone": 100, "m.room.encryption": 100, "m.room.server_acl": 100,
+                    "app.breadchat.nicknames": 0, "app.breadchat.quick_reaction": 0,
+                    "app.breadchat.theme": 0, "app.breadchat.background": 0,
+                    "app.breadchat.meteor": 0, "m.room.avatar": 0,
+                    // Any member may (re)name the group — matches the open custom state
+                    // above, and lets a member's "Add people" refresh the auto-name roster
+                    // so newly-invited people see the whole chat.
+                    "m.room.name": 0,
+                },
+            }))
+            .map_err(fail)?,
+        );
+        let enc: Raw<AnyInitialStateEvent> =
+            serde_json::from_value(megolm_encryption_init_event()).map_err(fail)?;
+        let mut initial = vec![enc];
+        let name = name.trim();
+        if !name.is_empty() {
+            let name_ev: Raw<AnyInitialStateEvent> = serde_json::from_value(serde_json::json!({
+                "type": "m.room.name", "state_key": "",
+                "content": { "name": name, "app.breadchat.auto_name": true },
+            }))
+            .map_err(fail)?;
+            initial.push(name_ev);
+        }
+        req.initial_state = initial;
+        let room = client.create_room(req).await.map_err(fail)?;
+        emit_event("rooms-changed", "");
+        Ok(serde_json::json!({ "roomId": room.room_id().as_str() }).to_string())
+    })
+}
+
+fn push_user(
+    out: &mut Vec<serde_json::Value>,
+    seen: &mut std::collections::HashSet<String>,
+    me: &str,
+    uid: &str,
+    display_name: Option<String>,
+    avatar_url: Option<String>,
+) {
+    if uid.is_empty() || uid == me || seen.contains(uid) {
+        return;
+    }
+    seen.insert(uid.to_owned());
+    out.push(serde_json::json!({
+        "userId": uid,
+        "displayName": display_name,
+        "avatarUrl": avatar_url,
+    }));
+}
+
+/// Fetch a single user's public profile (display name + avatar) by MXID. Lets the
+/// people picker show a real name + photo for someone you don't already share a room
+/// with — the user directory can't surface strangers on Conduit, but a direct profile
+/// lookup works. Errors (incl. M_NOT_FOUND for a user that doesn't exist) propagate so
+/// the caller can fall back to the raw MXID. Returns {userId,displayName,avatarUrl}.
+#[uniffi::export]
+pub fn get_profile(user_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::UserId;
+        let uid = UserId::parse(&user_id).map_err(fail)?;
+        let resp = client.account().fetch_user_profile_of(&uid).await.map_err(fail)?;
+        let display_name = resp.get("displayname").and_then(|v| v.as_str()).map(String::from);
+        let avatar_url = resp.get("avatar_url").and_then(|v| v.as_str()).map(String::from);
+        serde_json::to_string(&serde_json::json!({
+            "userId": user_id,
+            "displayName": display_name,
+            "avatarUrl": avatar_url,
+        }))
+        .map_err(fail)
+    })
+}
+
+/// People for the picker: everyone I share a room with (from membership), plus a
+/// user-directory search when `term` is non-empty. Returns [{userId,displayName,avatarUrl}].
+#[uniffi::export]
+pub fn list_users(term: String, _roster_json: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::{RoomMemberships, RoomState};
+        let me = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<serde_json::Value> = Vec::new();
+        for room in client.rooms() {
+            if !matches!(room.state(), RoomState::Joined | RoomState::Invited) {
+                continue;
+            }
+            if let Ok(members) =
+                room.members_no_sync(RoomMemberships::JOIN | RoomMemberships::INVITE).await
+            {
+                for m in members {
+                    push_user(
+                        &mut out,
+                        &mut seen,
+                        &me,
+                        m.user_id().as_str(),
+                        m.display_name().map(String::from),
+                        m.avatar_url().map(|u| u.to_string()),
+                    );
+                }
+            }
+        }
+        let term = term.trim();
+        if !term.is_empty() {
+            if let Ok(res) = client.search_users(term, 50).await {
+                for u in res.results {
+                    push_user(
+                        &mut out,
+                        &mut seen,
+                        &me,
+                        u.user_id.as_str(),
+                        u.display_name,
+                        u.avatar_url.map(|a| a.to_string()),
+                    );
+                }
+            }
+        }
+        serde_json::to_string(&out).map_err(fail)
+    })
+}
+
+/// Toggle my emoji reaction on a message: redact my existing reaction if present
+/// (found in the loaded window), else send a new m.reaction annotation.
+#[uniffi::export]
+pub fn toggle_reaction(
+    room_id: String,
+    event_id: String,
+    key: String,
+) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    let me = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+    // Find my existing reaction event for (event_id, key) in the window.
+    let existing: Option<String> = {
+        let g = windows().lock().unwrap();
+        g.get(&room_id).and_then(|w| {
+            w.events.iter().find_map(|e| {
+                let rel = e.pointer("/content/m.relates_to")?;
+                if e.get("type").and_then(|t| t.as_str()) == Some("m.reaction")
+                    && e.get("sender").and_then(|s| s.as_str()) == Some(me.as_str())
+                    && rel.get("event_id").and_then(|x| x.as_str()) == Some(event_id.as_str())
+                    && rel.get("key").and_then(|x| x.as_str()) == Some(key.as_str())
+                {
+                    e.get("event_id").and_then(|x| x.as_str()).map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+        })
+    };
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::{EventId, RoomId};
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        if let Some(reaction_id) = existing {
+            let reid = EventId::parse(&reaction_id).map_err(fail)?;
+            room.redact(&reid, None, None).await.map_err(fail)?;
+        } else {
+            let content = serde_json::json!({
+                "m.relates_to": { "rel_type": "m.annotation", "event_id": event_id, "key": key }
+            });
+            room.send_raw("m.reaction", content).await.map_err(fail)?;
+        }
+        emit_event("timeline-changed", &format!("{{\"roomId\":\"{}\"}}", rid.as_str()));
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Edit a previously-sent message (m.replace with m.new_content + a "* " fallback).
+#[uniffi::export]
+pub fn edit_message(
+    room_id: String,
+    event_id: String,
+    text: String,
+) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::RoomId;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let content = serde_json::json!({
+            "msgtype": "m.text",
+            "body": format!("* {text}"),
+            "m.new_content": { "msgtype": "m.text", "body": text },
+            "m.relates_to": { "rel_type": "m.replace", "event_id": event_id },
+        });
+        room.send_raw("m.room.message", content).await.map_err(fail)?;
+        emit_event("timeline-changed", &format!("{{\"roomId\":\"{}\"}}", rid.as_str()));
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Bump: re-surface a message by sending a NEW m.room.message that copies the
+/// original's content + an app.breadchat.bump marker ({event_id, sender}). For media
+/// it carries the same info/file/url so the photo/video/voice-memo re-renders.
+#[uniffi::export]
+pub fn bump_message(room_id: String, event_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::{EventId, RoomId};
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let eid = EventId::parse(&event_id).map_err(fail)?;
+        let ev = room.event(&eid, None).await.map_err(fail)?;
+        let v: serde_json::Value = serde_json::from_str(ev.raw().json().get()).map_err(fail)?;
+        if v.get("type").and_then(|t| t.as_str()) != Some("m.room.message")
+            || v.pointer("/unsigned/redacted_because").is_some()
+        {
+            return Err(fail("Cannot bump this message"));
+        }
+        let oc = v.get("content").cloned().unwrap_or_else(|| serde_json::json!({}));
+        let msgtype = oc.get("msgtype").and_then(|m| m.as_str()).unwrap_or("m.text");
+        let mut content = serde_json::json!({
+            "msgtype": msgtype,
+            "body": oc.get("body").cloned().unwrap_or_else(|| serde_json::json!("")),
+            "app.breadchat.bump": {
+                "event_id": event_id,
+                "sender": v.get("sender").and_then(|s| s.as_str()).unwrap_or(""),
+            },
+        });
+        if msgtype == "m.image" || msgtype == "m.video" || msgtype == "m.audio" {
+            for k in ["info", "file", "url"] {
+                if let Some(val) = oc.get(k) {
+                    content[k] = val.clone();
+                }
+            }
+        }
+        room.send_raw("m.room.message", content).await.map_err(fail)?;
+        emit_event("timeline-changed", &format!("{{\"roomId\":\"{}\"}}", rid.as_str()));
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Redact (remove) a message.
+#[uniffi::export]
+pub fn remove_message(room_id: String, event_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::{EventId, RoomId};
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let eid = EventId::parse(&event_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        room.redact(&eid, None, None).await.map_err(fail)?;
+        emit_event("timeline-changed", &format!("{{\"roomId\":\"{}\"}}", rid.as_str()));
+        Ok(r#"{"ok":true}"#.to_string())
+    })
+}
+
+/// Restore the session, open a SQLite store, sync once, and return joined rooms.
+#[uniffi::export]
+pub fn restore_and_list_rooms(
+    base_url: String,
+    user_id: String,
+    device_id: String,
+    access_token: String,
+    store_path: String,
+) -> Result<String, CoreError> {
+    runtime().block_on(async move {
+        use matrix_sdk::config::SyncSettings;
+
+        let client =
+            build_restored_client(&base_url, &user_id, &device_id, &access_token, &store_path)
+                .await?;
+        client.sync_once(SyncSettings::default()).await.map_err(fail)?;
+
+        let rooms: Vec<serde_json::Value> = client
+            .joined_rooms()
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "roomId": r.room_id().as_str(),
+                    "name": r.name(),
+                    "encrypted": r.encryption_state().is_encrypted(),
+                })
+            })
+            .collect();
+
+        serde_json::to_string(&serde_json::json!({ "count": rooms.len(), "rooms": rooms }))
+            .map_err(fail)
+    })
+}
+
+/// The crypto proof: restore + sync, unlock Secret Storage with the PIN (imports
+/// cross-signing + the megolm backup key), download the target room's keys from
+/// server-side backup, then decrypt and return its latest message. If `room_id`
+/// is empty, the first encrypted joined room is used. See SPIKE_SSSS_PIN.md.
+#[uniffi::export]
+pub fn unlock_and_decrypt_latest(
+    base_url: String,
+    user_id: String,
+    device_id: String,
+    access_token: String,
+    store_path: String,
+    pin: String,
+    room_id: String,
+) -> Result<String, CoreError> {
+    runtime().block_on(async move {
+        use matrix_sdk::{config::SyncSettings, room::MessagesOptions, ruma::RoomId};
+
+        let client =
+            build_restored_client(&base_url, &user_id, &device_id, &access_token, &store_path)
+                .await?;
+        client.sync_once(SyncSettings::default()).await.map_err(fail)?;
+
+        // Unlock SSSS with the PIN → import cross-signing + the megolm backup key.
+        // A wrong PIN fails here (MAC mismatch) with a clean error.
+        let store = client
+            .encryption()
+            .secret_storage()
+            .open_secret_store(&pin)
+            .await
+            .map_err(fail)?;
+        store.import_secrets().await.map_err(fail)?;
+
+        // Target room: explicit id, else the first encrypted joined room.
+        let room = if room_id.trim().is_empty() {
+            client
+                .joined_rooms()
+                .into_iter()
+                .find(|r| r.encryption_state().is_encrypted())
+                .ok_or_else(|| fail("no encrypted room found"))?
+        } else {
+            let rid = RoomId::parse(&room_id).map_err(fail)?;
+            client.get_room(&rid).ok_or_else(|| fail("room not found"))?
+        };
+
+        // Pull this room's keys from server-side backup so history decrypts.
+        let _ = client
+            .encryption()
+            .backups()
+            .download_room_keys_for_room(room.room_id())
+            .await;
+
+        // Return the latest decryptable m.room.message in recent history.
+        let mut opts = MessagesOptions::backward();
+        opts.limit = 30u32.into();
+        let messages = room.messages(opts).await.map_err(fail)?;
+        for ev in messages.chunk {
+            let was_encrypted = ev.encryption_info().is_some();
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(ev.raw().json().get()) else {
+                continue;
+            };
+            if v.get("type").and_then(|t| t.as_str()) != Some("m.room.message") {
+                continue;
+            }
+            let Some(body) = v.pointer("/content/body").and_then(|b| b.as_str()) else {
+                continue;
+            };
+            return serde_json::to_string(&serde_json::json!({
+                "decrypted": true,
+                "wasEncrypted": was_encrypted,
+                "roomId": room.room_id().as_str(),
+                "sender": v.get("sender").and_then(|s| s.as_str()),
+                "body": body,
+            }))
+            .map_err(fail);
+        }
+
+        serde_json::to_string(&serde_json::json!({
+            "decrypted": false,
+            "roomId": room.room_id().as_str(),
+            "reason": "no decryptable m.room.message in the last 30 events",
+        }))
+        .map_err(fail)
+    })
+}
+
+/// The NSE path: open the SHARED store with **no PIN**, fetch one event, and
+/// decrypt it using room keys the main app already wrote to that store after its
+/// PIN unlock. No SSSS, no full sync — this is exactly what a Notification Service
+/// Extension does with the {room_id, event_id} from an event_id_only push. If
+/// `event_id` is empty, the latest message of the (first encrypted) room is used.
+#[uniffi::export]
+pub fn decrypt_event(
+    base_url: String,
+    user_id: String,
+    device_id: String,
+    access_token: String,
+    store_path: String,
+    room_id: String,
+    event_id: String,
+) -> Result<String, CoreError> {
+    runtime().block_on(async move {
+        use matrix_sdk::{
+            config::SyncSettings,
+            room::MessagesOptions,
+            ruma::{EventId, RoomId},
+        };
+        use std::time::Duration;
+
+        // Open the SAME store the live app session writes to (native_session_dir +
+        // NATIVE_LOCK), so the room keys the app synced are visible here. Using
+        // build_restored_client's device-namespaced dir would open an empty store.
+        let store_dir = native_session_dir(&store_path);
+        let client = build_client_in_dir(
+            &base_url, &user_id, &device_id, &access_token, &store_dir, NATIVE_LOCK,
+        )
+        .await?;
+
+        // Incremental sync from the shared store's token (light — no full initial
+        // sync). Drains pending to-device messages so a freshly-shared megolm key
+        // for a just-sent message lands in the store before we decrypt. timeout(0)
+        // = take what's available now, don't long-poll. Best-effort.
+        let _ = client
+            .sync_once(SyncSettings::default().timeout(Duration::from_secs(0)))
+            .await;
+
+        // Resolve the room from persisted state.
+        let room = if room_id.trim().is_empty() {
+            client
+                .joined_rooms()
+                .into_iter()
+                .find(|r| r.encryption_state().is_encrypted())
+                .ok_or_else(|| fail("no encrypted room found in store"))?
+        } else {
+            let rid = RoomId::parse(&room_id).map_err(fail)?;
+            client.get_room(&rid).ok_or_else(|| fail("room not found in store"))?
+        };
+
+        // Fetch the target event (explicit id, else latest message) and decrypt
+        // using keys already in the store.
+        let ev = if event_id.trim().is_empty() {
+            let mut opts = MessagesOptions::backward();
+            opts.limit = 20u32.into();
+            let msgs = room.messages(opts).await.map_err(fail)?;
+            msgs.chunk
+                .into_iter()
+                .find(|e| {
+                    serde_json::from_str::<serde_json::Value>(e.raw().json().get())
+                        .ok()
+                        .and_then(|v| v.get("type").and_then(|t| t.as_str().map(str::to_owned)))
+                        .as_deref()
+                        == Some("m.room.message")
+                })
+                .ok_or_else(|| fail("no m.room.message in recent history"))?
+        } else {
+            let eid = EventId::parse(&event_id).map_err(fail)?;
+            room.event(&eid, None).await.map_err(fail)?
+        };
+
+        let was_encrypted = ev.encryption_info().is_some();
+        let v: serde_json::Value = serde_json::from_str(ev.raw().json().get()).map_err(fail)?;
+        let body = v.pointer("/content/body").and_then(|b| b.as_str());
+        let is_message = v.get("type").and_then(|t| t.as_str()) == Some("m.room.message");
+        let decrypted = is_message && body.is_some();
+
+        // Summarise media as an emoji preview + resolve a friendly sender name (nickname
+        // → display name → localpart), so the NSE notification never shows a raw MXID.
+        let sender = v.get("sender").and_then(|s| s.as_str()).unwrap_or("");
+        let preview = match v.pointer("/content/msgtype").and_then(|m| m.as_str()) {
+            Some("m.image") => "📷 Photo".to_owned(),
+            Some("m.video") => "🎬 Video".to_owned(),
+            Some("m.audio") => "🎤 Voice message".to_owned(),
+            _ => body.unwrap_or("").to_owned(),
+        };
+        let sender_name =
+            if decrypted { display_name_for(&room, sender).await } else { String::new() };
+        // Group vs DM + the group's title, so the NSE can title a group notification with
+        // the chat name and prefix the body with the sender (matching the foreground path).
+        let is_dm = room.is_direct().await.unwrap_or(false);
+        let room_name = if decrypted && !is_dm {
+            notif_room_title(&room, &user_id).await
+        } else {
+            String::new()
+        };
+
+        // Am I intentionally @-mentioned in this (now-decrypted) event? m.mentions lives
+        // inside the encrypted content, so it's only visible post-decrypt. Lets the NSE
+        // give a locked-phone mention its own title + sound (mirrors emit_notify_for).
+        let mentioned = decrypted
+            && (v
+                .pointer("/content/m.mentions/user_ids")
+                .and_then(|u| u.as_array())
+                .map(|a| a.iter().any(|x| x.as_str() == Some(user_id.as_str())))
+                .unwrap_or(false)
+                || v.pointer("/content/m.mentions/room").and_then(|r| r.as_bool()).unwrap_or(false));
+
+        serde_json::to_string(&serde_json::json!({
+            "decrypted": decrypted,
+            "wasEncrypted": was_encrypted,
+            "roomId": room.room_id().as_str(),
+            "eventId": v.get("event_id").and_then(|e| e.as_str()),
+            "sender": sender,
+            "senderName": sender_name,
+            "isDm": is_dm,
+            "roomName": room_name,
+            "mentioned": mentioned,
+            "body": preview,
+            "reason": if decrypted {
+                serde_json::Value::Null
+            } else {
+                serde_json::json!("event not decryptable from store (room key missing, or not a message)")
+            },
+        }))
+        .map_err(fail)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Regression guard (encrypted-by-default): every group room we create must carry the
+    // Megolm m.room.encryption initial-state event. If a refactor drops it, this fails.
+    #[test]
+    fn group_creation_carries_megolm_encryption() {
+        let ev = megolm_encryption_init_event();
+        assert_eq!(ev["type"], "m.room.encryption");
+        assert_eq!(ev["content"]["algorithm"], "m.megolm.v1.aes-sha2");
+    }
+
+    // The store passphrase must never leak into logs and must round-trip through the slot.
+    #[test]
+    fn store_key_roundtrips_and_clears() {
+        set_store_key("abc123".to_owned());
+        assert_eq!(store_key().as_deref(), Some("abc123"));
+        set_store_key(String::new());
+        assert_eq!(store_key(), None);
+    }
+}

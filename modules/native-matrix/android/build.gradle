@@ -1,0 +1,33 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'expo.modules.nativematrix'
+version = '0.1.0'
+
+android {
+  namespace "expo.modules.nativematrix"
+  defaultConfig {
+    versionCode 1
+    versionName "0.1.0"
+  }
+  lintOptions {
+    abortOnError false
+  }
+  sourceSets {
+    main {
+      // The Rust core .so per ABI (built by rust/build-android.sh via cargo-ndk).
+      jniLibs.srcDirs = ["src/main/jniLibs"]
+    }
+  }
+}
+
+dependencies {
+  // UniFFI's generated Kotlin bindings load the Rust .so through JNA (Java Native Access).
+  // The @aar variant bundles JNA's own native libs for Android.
+  implementation "net.java.dev.jna:jna:5.14.0@aar"
+  // Android Keystore-backed EncryptedSharedPreferences: at-rest protection for the SQLite
+  // store-encryption key (the Android equivalent of the iOS Keychain-held store key).
+  implementation "androidx.security:security-crypto:1.1.0-alpha06"
+}
