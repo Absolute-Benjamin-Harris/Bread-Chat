@@ -103,6 +103,17 @@ need a push gateway (e.g. [Sygnal](https://github.com/matrix-org/sygnal)); Andro
 additionally uses the FCM forwarder in `server/fcm-forwarder` (see its README). Set the
 gateway URLs in `.env.local` (see `.env.example`).
 
+## Support
+
+Need help, found a bug, or have a question? Please
+[open an issue](https://github.com/Absolute-Benjamin-Harris/Bread-Chat/issues) — that's
+the best way to reach us and track it to resolution.
+
+## Privacy
+
+Your messages, media, and voice notes are end-to-end encrypted; the server only ever
+stores ciphertext. See the [Privacy Policy](./PRIVACY.md) for what data the app handles.
+
 ## Contributing
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md), [SECURITY.md](./SECURITY.md), and
