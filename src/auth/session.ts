@@ -10,6 +10,11 @@ export interface Session {
   userId: string;
   deviceId: string;
   accessToken: string;
+  // Present when the homeserver issues refresh tokens. The native SDK renews the access
+  // token on the same device (handle_refresh_tokens) and emits 'session-tokens-changed' so
+  // we persist the rotated pair. Optional: older sessions and servers without refresh
+  // tokens simply omit it.
+  refreshToken?: string;
 }
 
 const KEY = 'breadchat.session.v1';
@@ -38,6 +43,7 @@ export function parseSession(raw: string | null): Session | null {
     userId: s.userId,
     deviceId: s.deviceId,
     accessToken: s.accessToken,
+    ...(typeof s.refreshToken === 'string' ? { refreshToken: s.refreshToken } : {}),
   };
 }
 

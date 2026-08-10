@@ -56,6 +56,19 @@ describe('messageGroupFlags', () => {
     expect(flags['1']).toEqual({ firstInRun: true, lastInRun: true });
     expect(flags['2']).toEqual({ firstInRun: true, lastInRun: true });
   });
+
+  // A 🔒 undecryptable placeholder is a system item: it must break runs and get no
+  // grouping flags, so it never merges into a real sender's bubble stack.
+  it('a utd placeholder breaks a run and gets no flags', () => {
+    const flags = messageGroupFlags([
+      msg({ eventId: '1', sender: '@jeff:srv' }),
+      msg({ eventId: 'u', sender: '@jeff:srv', system: 'utd', body: '' }),
+      msg({ eventId: '2', sender: '@jeff:srv' }),
+    ]);
+    expect(flags['u']).toBeUndefined();
+    expect(flags['1']).toEqual({ firstInRun: true, lastInRun: true });
+    expect(flags['2']).toEqual({ firstInRun: true, lastInRun: true });
+  });
 });
 
 describe('conversationBreaks', () => {

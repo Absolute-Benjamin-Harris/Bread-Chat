@@ -2198,6 +2198,7 @@ name = "native_matrix_core"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "futures-util",
  "matrix-sdk",
  "mime",
  "serde_json",

@@ -5,6 +5,39 @@
 /** Where the tray settles after a drag/fling. */
 export type SnapState = 'peek' | 'full' | 'closed';
 
+/** Which slice of the library the grid shows. GIFs are their own tab (they're photo
+ *  assets, but animated — see the send path, which ships them byte-for-byte). */
+export type MediaTab = 'all' | 'photos' | 'videos' | 'gifs';
+
+/**
+ * A GIF is detected by its filename extension — both iOS and Android surface a
+ * `.gif` filename on the asset. (mediaType is `photo` for GIFs, so it can't tell them
+ * apart.) Used both to route the send (raw `image/gif`, no JPEG re-encode) and to
+ * filter the GIFs tab.
+ */
+export function isGifFilename(filename?: string | null): boolean {
+  return !!filename && filename.trim().toLowerCase().endsWith('.gif');
+}
+
+/**
+ * Whether an asset (pre-classified as video/gif) belongs in the given tab. `all`
+ * shows everything; `photos` excludes GIFs so the GIFs tab is a distinct slice.
+ */
+export function assetMatchesTab(tab: MediaTab, a: { isVideo: boolean; isGif: boolean }): boolean {
+  switch (tab) {
+    case 'all':
+      return true;
+    case 'videos':
+      return a.isVideo;
+    case 'gifs':
+      return a.isGif;
+    case 'photos':
+      return !a.isVideo && !a.isGif;
+    default:
+      return true;
+  }
+}
+
 /**
  * Toggle an asset id in the ordered selection. Selecting appends (so the send
  * order matches tap order); tapping an already-selected asset removes it. Never

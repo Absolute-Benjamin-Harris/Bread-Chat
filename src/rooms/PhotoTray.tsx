@@ -16,7 +16,14 @@ import { PanGestureHandler, State } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as MediaLibrary from 'expo-media-library/legacy';
 import { colors, Icon, radius, spacing, Text } from '../theme';
-import { snapHeight, SnapState, toggleSelection } from './photoTrayState';
+import {
+  assetMatchesTab,
+  isGifFilename,
+  MediaTab,
+  snapHeight,
+  SnapState,
+  toggleSelection,
+} from './photoTrayState';
 import { formatDuration } from './videoMeta';
 
 // A tight photo-grid gutter — deliberately smaller than the spacing tokens (which
@@ -33,12 +40,11 @@ const CELL = Math.floor((SCREEN.width - GRID_GAP * (COLUMNS + 1)) / COLUMNS);
 
 type Asset = MediaLibrary.Asset;
 
-/** Which slice of the library the grid shows. */
-type MediaTab = 'all' | 'photos' | 'videos';
 const TABS: { key: MediaTab; label: string }[] = [
   { key: 'all', label: 'All' },
   { key: 'photos', label: 'Photos' },
   { key: 'videos', label: 'Videos' },
+  { key: 'gifs', label: 'GIFs' },
 ];
 
 export function PhotoTray({
@@ -75,10 +81,13 @@ export function PhotoTray({
   const cursor = useRef<{ after?: string; hasNext: boolean }>({ hasNext: true });
 
   // Filter the loaded library by the active tab. Selection state is by id, so it
-  // survives switching tabs — you can pick photos and videos and send them together.
+  // survives switching tabs — you can pick photos, gifs, and videos and send them
+  // together. GIFs are their own slice (excluded from Photos).
   const isVideo = (a: Asset) => a.mediaType === MediaLibrary.MediaType.video;
-  const visibleAssets =
-    tab === 'all' ? assets : assets.filter((a) => (tab === 'videos' ? isVideo(a) : !isVideo(a)));
+  const isGif = (a: Asset) => isGifFilename(a.filename);
+  const visibleAssets = assets.filter((a) =>
+    assetMatchesTab(tab, { isVideo: isVideo(a), isGif: isGif(a) }),
+  );
 
   // The animated tray height, plus a mirror ref we can read synchronously mid-drag.
   const height = useRef(new Animated.Value(peek)).current;
@@ -162,9 +171,10 @@ export function PhotoTray({
     onClose();
   }, [selected, assets, onSend, onClose]);
 
-  // The single photo eligible for editing (exactly one selected, and it's not a video).
+  // The single photo eligible for editing (exactly one selected; not a video, and not a
+  // GIF — the editor captures a static frame, which would flatten an animation).
   const single = selected.length === 1 ? assets.find((a) => a.id === selected[0]) : undefined;
-  const editable = single && !isVideo(single) ? single : undefined;
+  const editable = single && !isVideo(single) && !isGif(single) ? single : undefined;
 
   const settle = useCallback(
     (target: SnapState) => {
@@ -261,7 +271,13 @@ export function PhotoTray({
           ListEmptyComponent={
             loading ? null : (
               <Text variant="meta" color={colors.text.tertiary} style={styles.emptyTab}>
-                {tab === 'videos' ? 'No videos' : tab === 'photos' ? 'No photos' : 'No media'}
+                {tab === 'videos'
+                  ? 'No videos'
+                  : tab === 'photos'
+                    ? 'No photos'
+                    : tab === 'gifs'
+                      ? 'No GIFs'
+                      : 'No media'}
               </Text>
             )
           }

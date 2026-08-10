@@ -66,7 +66,9 @@ export interface Message {
   // Set for a system event, rendered as a centered notice instead of a bubble. The
   // actor is `sender`/`mine`. For 'rename', `body` is the new name. For member
   // changes, `target`/`targetMine` is the affected user. For 'removed' (a redacted
-  // message), `sender`/`mine` is who removed it.
+  // message), `sender`/`mine` is who removed it. For 'utd' (an undecryptable incoming
+  // message we're missing the room key for), it's shown as a 🔒 placeholder that
+  // backfills into the real message once the key arrives.
   system?:
     | 'rename'
     | 'avatar'
@@ -80,7 +82,13 @@ export interface Message {
     | 'meteor'
     | 'subgroup-created'
     | 'subgroup-joined'
-    | 'removed';
+    | 'removed'
+    | 'utd';
+  // For 'utd' placeholders: the SDK's structured decryption-failure reason code (e.g.
+  // 'missing_megolm_session') + the megolm session id — surfaced on the placeholder so an
+  // affected user's screenshot classifies *why* the message couldn't be decrypted.
+  utdReason?: string;
+  utdSessionId?: string;
   target?: string;
   targetMine?: boolean;
   // For 'subgroup-joined' when more than one member was added at once: how many.

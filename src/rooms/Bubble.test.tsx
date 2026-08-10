@@ -87,6 +87,24 @@ describe('Bubble', () => {
     expect(line.justifyContent).toBe('flex-start');
   });
 
+  // Regression: another user's reply preview sits inside `bubbleStack`, which is
+  // already offset past the avatar gutter, so it must NOT add its own avatar-width
+  // marginLeft — otherwise it double-indents and drifts right of the bubble below it.
+  const replyTo = { eventId: '$orig', sender: '@sarah:srv', body: 'earlier', mine: false };
+
+  it("does not double-indent another user's reply preview", async () => {
+    const { getByTestId } = await renderBubble({ mine: false, replyTo });
+    const ctx = StyleSheet.flatten(getByTestId('reply-context').props.style);
+    expect(ctx.marginLeft).toBeUndefined();
+    expect(ctx.alignItems).toBe('flex-start');
+  });
+
+  it('right-aligns my own reply preview', async () => {
+    const { getByTestId } = await renderBubble({ mine: true, replyTo: { ...replyTo, mine: true } });
+    const ctx = StyleSheet.flatten(getByTestId('reply-context').props.style);
+    expect(ctx.alignItems).toBe('flex-end');
+  });
+
   it('opens the who-reacted popup when a sticker is tapped', async () => {
     const onReactionPress = jest.fn();
     const { getByLabelText } = await renderBubble(

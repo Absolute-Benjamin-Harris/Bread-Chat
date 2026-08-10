@@ -47,6 +47,36 @@ export function useAuth(bridge: MatrixBridge) {
     };
   }, [bridge, store]);
 
+  // Native session lifecycle events. 'session-tokens-changed' fires when the SDK renews the
+  // access token on this same device (handle_refresh_tokens) — persist the rotated pair so the
+  // next cold launch uses it. 'auth-invalid' fires only when the token is genuinely rejected
+  // and could not be refreshed — the ONE place a clean sign-out (wiping the session) is correct.
+  useEffect(() => {
+    const offTokens = bridge.on('session-tokens-changed', (d) => {
+      const t = d as { accessToken?: unknown; refreshToken?: unknown } | null;
+      const accessToken = typeof t?.accessToken === 'string' ? t.accessToken : undefined;
+      if (!accessToken) return;
+      const refreshToken = typeof t?.refreshToken === 'string' ? t.refreshToken : undefined;
+      void store.load().then((cur) => {
+        if (!cur) return;
+        const next: Session = { ...cur, accessToken, ...(refreshToken ? { refreshToken } : {}) };
+        return store.save(next).then(() => {
+          setState({ status: 'signedIn', session: next });
+          // Keep the NSE's shared-Keychain copy in sync so killed-app push decryption uses
+          // the rotated token (best-effort; a failure only degrades notifications).
+          void bridge.call('saveSessionForNSE', next).catch(() => {});
+        });
+      });
+    });
+    const offInvalid = bridge.on('auth-invalid', () => {
+      void logoutAction(bridge, store).finally(() => setState({ status: 'signedOut' }));
+    });
+    return () => {
+      offTokens();
+      offInvalid();
+    };
+  }, [bridge, store]);
+
   const login = useCallback(
     async (baseUrl: string, username: string, password: string) => {
       const session = await loginAction(bridge, store, baseUrl, username, password);

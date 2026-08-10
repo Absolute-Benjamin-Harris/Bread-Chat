@@ -1,4 +1,51 @@
-import { snapHeight, toggleSelection } from './photoTrayState';
+import {
+  assetMatchesTab,
+  isGifFilename,
+  snapHeight,
+  toggleSelection,
+} from './photoTrayState';
+
+describe('isGifFilename', () => {
+  it('detects a .gif extension case-insensitively', () => {
+    expect(isGifFilename('reaction.gif')).toBe(true);
+    expect(isGifFilename('REACTION.GIF')).toBe(true);
+    expect(isGifFilename('  spaced.Gif  ')).toBe(true);
+  });
+
+  it('is false for non-gifs, missing names, and "gif" elsewhere', () => {
+    expect(isGifFilename('photo.jpg')).toBe(false);
+    expect(isGifFilename('clip.mov')).toBe(false);
+    expect(isGifFilename('gif.png')).toBe(false); // "gif" in the stem, not the ext
+    expect(isGifFilename(undefined)).toBe(false);
+    expect(isGifFilename(null)).toBe(false);
+    expect(isGifFilename('')).toBe(false);
+  });
+});
+
+describe('assetMatchesTab', () => {
+  const photo = { isVideo: false, isGif: false };
+  const gif = { isVideo: false, isGif: true };
+  const video = { isVideo: true, isGif: false };
+
+  it('all shows everything', () => {
+    expect(assetMatchesTab('all', photo)).toBe(true);
+    expect(assetMatchesTab('all', gif)).toBe(true);
+    expect(assetMatchesTab('all', video)).toBe(true);
+  });
+
+  it('photos excludes gifs and videos', () => {
+    expect(assetMatchesTab('photos', photo)).toBe(true);
+    expect(assetMatchesTab('photos', gif)).toBe(false);
+    expect(assetMatchesTab('photos', video)).toBe(false);
+  });
+
+  it('gifs shows only gifs; videos shows only videos', () => {
+    expect(assetMatchesTab('gifs', gif)).toBe(true);
+    expect(assetMatchesTab('gifs', photo)).toBe(false);
+    expect(assetMatchesTab('videos', video)).toBe(true);
+    expect(assetMatchesTab('videos', gif)).toBe(false);
+  });
+});
 
 describe('toggleSelection', () => {
   it('appends new ids in tap order', () => {

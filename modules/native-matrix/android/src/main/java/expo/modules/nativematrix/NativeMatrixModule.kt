@@ -191,7 +191,8 @@ class NativeMatrixModule : Module() {
       "restoreSession" -> {
         resumeSession(
           p.getString("baseUrl"), p.getString("userId"),
-          p.getString("deviceId"), p.getString("accessToken"), storePath()
+          p.getString("deviceId"), p.getString("accessToken"),
+          p.optString("refreshToken", ""), storePath()
         )
         "{\"ok\":true}"
       }

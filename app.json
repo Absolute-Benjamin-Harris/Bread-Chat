@@ -10,7 +10,7 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "chat.bread.app",
-      "buildNumber": "25",
+      "buildNumber": "31",
       "entitlements": {
         "aps-environment": "production",
         "com.apple.security.application-groups": [
@@ -56,7 +56,8 @@
             }
           ]
         }
-      ]
+      ],
+      "versionCode": 1
     },
     "web": {
       "favicon": "./assets/favicon.png"

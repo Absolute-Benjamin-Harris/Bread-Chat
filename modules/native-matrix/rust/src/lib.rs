@@ -65,6 +65,16 @@ fn fail(e: impl std::fmt::Display) -> CoreError {
     CoreError::Failed { reason: e.to_string() }
 }
 
+/// Treat an empty string (the wire representation for "absent" across the FFI/JSON boundary)
+/// as `None`. Used for the optional refresh token threaded through the session entry points.
+fn opt(s: &str) -> Option<&str> {
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // At-rest store encryption (security hardening). The SQLite crypto+state store is
 // opened with a high-entropy passphrase (matrix-sdk-store-encryption) instead of
@@ -124,14 +134,23 @@ async fn build_restored_client(
     user_id: &str,
     device_id: &str,
     access_token: &str,
+    refresh_token: Option<&str>,
     store_path: &str,
 ) -> Result<matrix_sdk::Client, CoreError> {
     // A crypto store is bound to one (user, device). Namespace the store dir per
     // device so a session that rotates its device_id starts a fresh store instead
     // of colliding ("account in the store doesn't match") with a stale one.
     let store_dir = format!("{store_path}/{device_id}");
-    build_client_in_dir(base_url, user_id, device_id, access_token, &store_dir, "bread-chat-app")
-        .await
+    build_client_in_dir(
+        base_url,
+        user_id,
+        device_id,
+        access_token,
+        refresh_token,
+        &store_dir,
+        "bread-chat-app",
+    )
+    .await
 }
 
 /// Restore a Matrix session into an EXACT store dir (no per-device namespacing) with
@@ -142,6 +161,7 @@ async fn build_client_in_dir(
     user_id: &str,
     device_id: &str,
     access_token: &str,
+    refresh_token: Option<&str>,
     store_dir: &str,
     lock_name: &str,
 ) -> Result<matrix_sdk::Client, CoreError> {
@@ -156,10 +176,14 @@ async fn build_client_in_dir(
     let device: OwnedDeviceId = OwnedDeviceId::from(device_id);
 
     // Open the store with the at-rest encryption passphrase (None ⇒ legacy plaintext).
+    // handle_refresh_tokens: when the homeserver issues a refresh token, the SDK renews an
+    // expired access token in-place (on THIS device) instead of erroring — preventing the
+    // expiry→re-login→new-device sprawl. Inert if the server never issues one.
     let key = store_key();
     let client = matrix_sdk::Client::builder()
         .homeserver_url(base_url)
         .sqlite_store(store_dir, key.as_deref())
+        .handle_refresh_tokens()
         .build()
         .await
         .map_err(fail)?;
@@ -167,7 +191,10 @@ async fn build_client_in_dir(
     client
         .restore_session(MatrixSession {
             meta: SessionMeta { user_id: user, device_id: device },
-            tokens: SessionTokens { access_token: access_token.to_owned(), refresh_token: None },
+            tokens: SessionTokens {
+                access_token: access_token.to_owned(),
+                refresh_token: refresh_token.map(|t| t.to_owned()),
+            },
         })
         .await
         .map_err(fail)?;
@@ -216,6 +243,12 @@ fn stop_flag() -> &'static AtomicBool {
     static F: OnceLock<AtomicBool> = OnceLock::new();
     F.get_or_init(|| AtomicBool::new(false))
 }
+/// Wall-clock ms of the last successful sync — surfaced in the debug panel as
+/// "sync freshness" (a stale value points at a broken/stalled transport).
+fn last_sync_at() -> &'static std::sync::atomic::AtomicI64 {
+    static S: OnceLock<std::sync::atomic::AtomicI64> = OnceLock::new();
+    S.get_or_init(|| std::sync::atomic::AtomicI64::new(0))
+}
 fn sink_slot() -> &'static Mutex<Option<Arc<dyn EventSink>>> {
     static K: OnceLock<Mutex<Option<Arc<dyn EventSink>>>> = OnceLock::new();
     K.get_or_init(|| Mutex::new(None))
@@ -243,14 +276,17 @@ pub fn start_session(
     user_id: String,
     device_id: String,
     access_token: String,
+    refresh_token: String,
     store_path: String,
 ) -> Result<(), CoreError> {
     // Cancel any prior sync loop, then build the new client.
     stop_flag().store(true, Ordering::SeqCst);
+    let refresh = opt(&refresh_token);
     let client = runtime().block_on(build_restored_client(
-        &base_url, &user_id, &device_id, &access_token, &store_path,
+        &base_url, &user_id, &device_id, &access_token, refresh, &store_path,
     ))?;
     *client_slot().lock().unwrap() = Some(client.clone());
+    spawn_session_token_watcher(client.clone());
     spawn_sync_loop(client);
     Ok(())
 }
@@ -334,6 +370,9 @@ async fn emit_notify_for(
 /// `sync` + `rooms-changed` each iteration; cancelled via `stop_flag`.
 fn spawn_sync_loop(client: matrix_sdk::Client) {
     stop_flag().store(false, Ordering::SeqCst);
+    // Backfill undecryptable messages the moment their key lands (self-heal forward,
+    // initial share, or backup). Fire-and-forget, like spawn_backup_download.
+    spawn_room_key_watcher(client.clone());
     std::thread::Builder::new()
         .name("matrix-sync".into())
         .spawn(move || {
@@ -355,6 +394,7 @@ fn spawn_sync_loop(client: matrix_sdk::Client) {
                                     return Ok(matrix_sdk::LoopCtrl::Break);
                                 }
                                 if let Ok(response) = &res {
+                                    last_sync_at().store(now_ms(), Ordering::SeqCst);
                                     let is_first = first.swap(false, Ordering::Relaxed);
                                     let state = if is_first { "PREPARED" } else { "SYNCING" };
                                     let me =
@@ -490,6 +530,98 @@ fn spawn_backup_download(client: matrix_sdk::Client) {
                         "timeline-changed",
                         &format!("{{\"roomId\":\"{}\"}}", room.room_id().as_str()),
                     );
+                }
+            });
+        })
+        .ok();
+}
+
+/// Watch for room keys arriving (an initial share, a forwarded key from an
+/// `m.room_key_request` self-heal, or a backup download) and nudge the affected
+/// room's timeline to re-decrypt. A message that was undecryptable — shown as a 🔒
+/// placeholder (see `utd_item`) instead of being dropped — then backfills into the
+/// real message the instant its key lands, without the user reopening the chat.
+/// Runs on its own thread since the crypto stream future is !Send.
+fn spawn_room_key_watcher(client: matrix_sdk::Client) {
+    std::thread::Builder::new()
+        .name("room-key-watch".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(_) => return,
+            };
+            rt.block_on(async move {
+                use futures_util::StreamExt;
+                let Some(mut stream) = client.encryption().room_keys_received_stream().await else {
+                    return;
+                };
+                while let Some(update) = stream.next().await {
+                    if stop_flag().load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(infos) = update else { continue };
+                    // Dedupe rooms so a burst of keys refreshes each chat once.
+                    let mut rooms = std::collections::BTreeSet::new();
+                    for info in infos {
+                        rooms.insert(info.room_id.to_string());
+                    }
+                    if rooms.is_empty() {
+                        continue;
+                    }
+                    for room_id in &rooms {
+                        emit_event(
+                            "timeline-changed",
+                            &format!("{{\"roomId\":\"{}\"}}", room_id),
+                        );
+                    }
+                    // Refresh the room list too (a decrypted last message → preview fills in).
+                    emit_event("rooms-changed", "");
+                }
+            });
+        })
+        .ok();
+}
+
+/// Watch the SDK's session-change broadcast so token lifecycle events reach RN.
+/// - `TokensRefreshed`: the access token was renewed in place (handle_refresh_tokens) — emit the
+///   rotated pair so RN re-persists it (else the next cold launch reuses a stale token).
+/// - `UnknownToken`: the token is invalid and could NOT be refreshed — emit `auth-invalid` so RN
+///   does a clean sign-out. This is the ONLY legitimate forced sign-out (a plain sync/store error
+///   never gets here, so it can't mint a new device).
+/// A periodic recv timeout lets the loop observe `stop_flag` and exit on session teardown.
+fn spawn_session_token_watcher(client: matrix_sdk::Client) {
+    std::thread::Builder::new()
+        .name("session-token-watch".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(_) => return,
+            };
+            rt.block_on(async move {
+                use matrix_sdk::SessionChange;
+                use tokio::sync::broadcast::error::RecvError;
+                let mut rx = client.subscribe_to_session_changes();
+                loop {
+                    if stop_flag().load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv()).await {
+                        Ok(Ok(SessionChange::TokensRefreshed)) => {
+                            if let Some(t) = client.session_tokens() {
+                                let payload = serde_json::json!({
+                                    "accessToken": t.access_token,
+                                    "refreshToken": t.refresh_token,
+                                });
+                                emit_event("session-tokens-changed", &payload.to_string());
+                            }
+                        }
+                        Ok(Ok(SessionChange::UnknownToken(_))) => {
+                            emit_event("auth-invalid", "{}");
+                        }
+                        Ok(Err(RecvError::Lagged(_))) => continue,
+                        Ok(Err(RecvError::Closed)) => break,
+                        Err(_elapsed) => continue, // periodic wake to re-check stop_flag
+                    }
                 }
             });
         })
@@ -815,6 +947,7 @@ pub fn native_login(
         let client = matrix_sdk::Client::builder()
             .homeserver_url(&base_url)
             .sqlite_store(&store_dir, store_key().as_deref())
+            .handle_refresh_tokens()
             .build()
             .await
             .map_err(fail)?;
@@ -822,6 +955,7 @@ pub fn native_login(
             .matrix_auth()
             .login_username(&username, &password)
             .initial_device_display_name("Bread Chat (native)")
+            .request_refresh_token()
             .send()
             .await
             .map_err(fail)?;
@@ -839,10 +973,15 @@ pub fn native_login(
     // The access token identifies this native device on the server; RN persists it so
     // resume_session can restore this device on the next cold launch (no password).
     let access_token = client.access_token().unwrap_or_default();
+    // Refresh token (if the homeserver issued one) so RN can persist it and cold-launch
+    // resume can renew the access token in place instead of forcing a new-device re-login.
+    let refresh_token = client.session_tokens().and_then(|t| t.refresh_token).unwrap_or_default();
     *client_slot().lock().unwrap() = Some(client.clone());
+    spawn_session_token_watcher(client.clone());
     spawn_sync_loop(client);
     serde_json::to_string(&serde_json::json!({
-        "userId": user_id, "deviceId": device_id, "accessToken": access_token,
+        "userId": user_id, "deviceId": device_id,
+        "accessToken": access_token, "refreshToken": refresh_token,
     }))
     .map_err(fail)
 }
@@ -856,6 +995,7 @@ pub fn resume_session(
     user_id: String,
     device_id: String,
     access_token: String,
+    refresh_token: String,
     store_path: String,
 ) -> Result<(), CoreError> {
     stop_flag().store(true, Ordering::SeqCst);
@@ -875,9 +1015,10 @@ pub fn resume_session(
         return Err(fail("legacy-plaintext-store: re-login required for at-rest encryption"));
     }
     let client = runtime().block_on(build_client_in_dir(
-        &base_url, &user_id, &device_id, &access_token, &store_dir, NATIVE_LOCK,
+        &base_url, &user_id, &device_id, &access_token, opt(&refresh_token), &store_dir, NATIVE_LOCK,
     ))?;
     *client_slot().lock().unwrap() = Some(client.clone());
+    spawn_session_token_watcher(client.clone());
     spawn_sync_loop(client);
     Ok(())
 }
@@ -909,7 +1050,7 @@ pub fn ext_restore(
         // app's persistent device wrote (its room keys must be visible to encrypt/send here).
         let store_dir = native_session_dir(&store_path);
         let c = runtime().block_on(build_client_in_dir(
-            &base_url, &user_id, &device_id, &access_token, &store_dir, NATIVE_LOCK,
+            &base_url, &user_id, &device_id, &access_token, None, &store_dir, NATIVE_LOCK,
         ))?;
         *client_slot().lock().unwrap() = Some(c.clone());
         c
@@ -945,6 +1086,7 @@ pub fn native_register(
         let client = matrix_sdk::Client::builder()
             .homeserver_url(&base_url)
             .sqlite_store(&store_dir, store_key().as_deref())
+            .handle_refresh_tokens()
             .build()
             .await
             .map_err(fail)?;
@@ -957,6 +1099,8 @@ pub fn native_register(
             req.username = Some(username.clone());
             req.password = Some(password.clone());
             req.initial_device_display_name = Some("Bread Chat".to_owned());
+            // Ask for a refresh token so an expired access token renews in place (same device).
+            req.refresh_token = true;
             req.auth = auth.clone();
             match client.matrix_auth().register(req).await {
                 Ok(resp) => return Ok::<_, CoreError>((client, resp)),
@@ -989,10 +1133,13 @@ pub fn native_register(
     let user_id = resp.user_id.to_string();
     let device_id = resp.device_id.map(|d| d.to_string()).unwrap_or_default();
     let access_token = resp.access_token.ok_or_else(|| fail("no access token from register"))?;
+    let refresh_token = resp.refresh_token.unwrap_or_default();
     *client_slot().lock().unwrap() = Some(client.clone());
+    spawn_session_token_watcher(client.clone());
     spawn_sync_loop(client);
     serde_json::to_string(&serde_json::json!({
-        "userId": user_id, "deviceId": device_id, "accessToken": access_token,
+        "userId": user_id, "deviceId": device_id,
+        "accessToken": access_token, "refreshToken": refresh_token,
     }))
     .map_err(fail)
 }
@@ -1087,14 +1234,75 @@ pub fn bootstrap_with_pin(pin: String, password: String) -> Result<String, CoreE
 pub fn native_logout(store_path: String) -> Result<String, CoreError> {
     let client = client_slot().lock().unwrap().clone();
     stop_flag().store(true, Ordering::SeqCst);
-    if let Some(client) = client {
+    // Retry the server-side logout so the device is actually DELETED, not just the local
+    // session wiped. Swallowing this (the old `let _ = …`) orphans the device on the
+    // server; repeated login/logout cycles then pile up stale devices that exhaust
+    // one-time keys and wedge Olm sessions — a key cause of missing_megolm_session UTDs.
+    let server_logout_ok = if let Some(client) = client {
         runtime().block_on(async move {
-            let _ = client.matrix_auth().logout().await;
-        });
-    }
+            for attempt in 0..3 {
+                if client.matrix_auth().logout().await.is_ok() {
+                    return true;
+                }
+                if attempt < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                }
+            }
+            false
+        })
+    } else {
+        false
+    };
     *client_slot().lock().unwrap() = None;
     let _ = std::fs::remove_dir_all(native_session_dir(&store_path));
-    Ok(r#"{"ok":true}"#.to_string())
+    Ok(serde_json::json!({ "ok": true, "serverLogout": server_logout_ok }).to_string())
+}
+
+/// Delete all of this account's OTHER devices (keeping the current one) — the user-side
+/// cleanup for device sprawl. Sprawl (from login/logout/reset cycles that orphan devices)
+/// exhausts one-time keys and multiplies Olm sessions that wedge, causing intermittent
+/// `missing_megolm_session` UTDs. Requires the account password (Matrix UIA gates device
+/// deletion). Returns `{ deleted: N }`.
+#[uniffi::export]
+pub fn delete_other_devices(password: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    let my_device = client.device_id().map(|d| d.to_owned());
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::api::client::device::delete_devices;
+        use matrix_sdk::ruma::api::client::uiaa::{AuthData, Password, UserIdentifier};
+        let user_id = client.user_id().ok_or_else(|| fail("no user"))?.to_owned();
+        let my_device = my_device.ok_or_else(|| fail("no device"))?;
+
+        // Every device except the one we're on.
+        let resp = client.devices().await.map_err(fail)?;
+        let others: Vec<matrix_sdk::ruma::OwnedDeviceId> = resp
+            .devices
+            .into_iter()
+            .map(|d| d.device_id)
+            .filter(|d| *d != my_device)
+            .collect();
+        if others.is_empty() {
+            return Ok(serde_json::json!({ "deleted": 0 }).to_string());
+        }
+        let count = others.len();
+        let make_req = |auth: Option<AuthData>| {
+            let mut r = delete_devices::v3::Request::new(others.clone());
+            r.auth = auth;
+            r
+        };
+        // First call is unauthenticated → the server answers with a UIA challenge; retry
+        // with the password (mirrors native_change_password).
+        match client.send(make_req(None)).await.map_err(matrix_sdk::Error::from) {
+            Ok(_) => {}
+            Err(e) => {
+                let uiaa = e.as_uiaa_response().ok_or_else(|| fail(e.to_string()))?;
+                let mut pw = Password::new(UserIdentifier::from(user_id), password);
+                pw.session = uiaa.session.clone();
+                client.send(make_req(Some(AuthData::Password(pw)))).await.map_err(fail)?;
+            }
+        }
+        Ok(serde_json::json!({ "deleted": count }).to_string())
+    })
 }
 
 /// Crypto gate status (mirrors the WebView getCryptoStatus): `needs` drives the PIN
@@ -1132,6 +1340,82 @@ pub fn get_crypto_status() -> Result<String, CoreError> {
             "backupOnServer": backup_on_server,
             "thisDeviceVerified": this_device_verified,
             "backupVersion": serde_json::Value::Null,
+        }))
+        .map_err(fail)
+    })
+}
+
+/// Diagnostic snapshot for the in-app debug panel (Settings → Diagnostics): identity,
+/// this account's devices + last-seen (device sprawl), crypto readiness, one-time-key
+/// stock, and sync freshness. Metadata only — NO message content, NO access token — so an
+/// affected user can screenshot/copy it to help us classify decryption failures remotely.
+#[uniffi::export]
+pub fn get_debug_info() -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    let user_id = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+    let device_id = client.device_id().map(|d| d.to_string()).unwrap_or_default();
+    let homeserver = client.homeserver().to_string();
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::api::client::keys::upload_keys;
+        use matrix_sdk::ruma::OneTimeKeyAlgorithm;
+        let enc = client.encryption();
+
+        let cross_signing_ready =
+            enc.cross_signing_status().await.map(|c| c.is_complete()).unwrap_or(false);
+        let secret_storage_ready = enc.secret_storage().is_enabled().await.unwrap_or(false);
+        let backup_active = enc.backups().are_enabled().await;
+        let backup_on_server = enc.backups().exists_on_server().await.unwrap_or(false);
+        let this_device_verified =
+            matches!(enc.get_own_device().await, Ok(Some(ref d)) if d.is_cross_signed_by_owner());
+
+        // This account's devices (/devices) → sprawl + activity (last-seen). Many stale
+        // devices is a prime cause of key-delivery failure (OTK churn + Olm wedging).
+        let (device_count, devices) = match client.devices().await {
+            Ok(resp) => {
+                let list: Vec<serde_json::Value> = resp
+                    .devices
+                    .iter()
+                    .map(|d| {
+                        serde_json::json!({
+                            "deviceId": d.device_id.as_str(),
+                            "displayName": d.display_name,
+                            "lastSeenTs": d.last_seen_ts.map(|t| u64::from(t.get()) as i64),
+                        })
+                    })
+                    .collect();
+                (list.len() as i64, list)
+            }
+            Err(_) => (-1, Vec::new()),
+        };
+
+        // One-time-key stock for THIS device: an empty /keys/upload returns the current
+        // counts without changing anything. Low stock ⇒ other users can't establish an Olm
+        // session to share room keys ⇒ missing_megolm_session. -1 = couldn't read.
+        let one_time_keys = match client.send(upload_keys::v3::Request::default()).await {
+            Ok(resp) => resp
+                .one_time_key_counts
+                .get(&OneTimeKeyAlgorithm::SignedCurve25519)
+                .map(|c| u64::from(*c) as i64)
+                .unwrap_or(0),
+            Err(_) => -1,
+        };
+
+        let last = last_sync_at().load(Ordering::SeqCst);
+        let sync_ago_ms = if last > 0 { now_ms() - last } else { -1 };
+
+        serde_json::to_string(&serde_json::json!({
+            "userId": user_id,
+            "deviceId": device_id,
+            "homeserver": homeserver,
+            "deviceCount": device_count,
+            "devices": devices,
+            "crossSigningReady": cross_signing_ready,
+            "secretStorageReady": secret_storage_ready,
+            "backupActive": backup_active,
+            "backupOnServer": backup_on_server,
+            "thisDeviceVerified": this_device_verified,
+            "oneTimeKeys": one_time_keys,
+            "syncAgoMs": sync_ago_ms,
         }))
         .map_err(fail)
     })
@@ -1333,6 +1617,40 @@ fn system_item(v: &serde_json::Value, me: &str, is_dm: bool) -> Option<serde_jso
     }
 }
 
+/// A placeholder timeline item for an *undecryptable* incoming message (an
+/// `m.room.encrypted` event we're missing the Megolm room key for). Without this the
+/// event matches neither `m.room.message` nor any `system_item` arm and is silently
+/// dropped — so the message vanishes with no trace even though a notification fired.
+/// Surfacing it as a `system: "utd"` item lets the UI show a 🔒 placeholder, and the
+/// item backfills into the real message once the key arrives (see spawn_room_key_watcher).
+fn utd_item(v: &serde_json::Value, me: &str) -> Option<serde_json::Value> {
+    if v.get("type").and_then(|t| t.as_str()) != Some("m.room.encrypted") {
+        return None;
+    }
+    let sender = v.get("sender").and_then(|s| s.as_str()).unwrap_or("");
+    // The structured decryption-failure reason captured in parse_chunk (why this couldn't
+    // decrypt) + the megolm session id, surfaced so the placeholder can classify the failure.
+    let utd = v.get("_bread_utd");
+    let reason = utd.and_then(|u| u.get("reason")).and_then(|r| r.as_str()).unwrap_or("");
+    let session_id = utd
+        .and_then(|u| u.get("sessionId"))
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| v.pointer("/content/session_id").and_then(|s| s.as_str()))
+        .unwrap_or("");
+    Some(serde_json::json!({
+        "eventId": v.get("event_id").and_then(|e| e.as_str()).unwrap_or(""),
+        "sender": sender,
+        "ts": v.get("origin_server_ts").and_then(|t| t.as_i64()).unwrap_or(0),
+        "mine": sender == me,
+        "body": "",
+        "status": "sent",
+        "system": "utd",
+        "utdReason": reason,
+        "utdSessionId": session_id,
+    }))
+}
+
 /// Map events to ChatScreen `Message[]` (chronological — oldest first), aggregating
 /// m.reaction events + resolving reply previews from the window or `extra` targets
 /// (events fetched because a reply pointed outside the loaded window).
@@ -1419,7 +1737,17 @@ fn map_messages(
     let mut items: Vec<serde_json::Value> = events
         .iter()
         .filter_map(|v| {
-            if v.get("type").and_then(|t| t.as_str()) != Some("m.room.message") {
+            let ty = v.get("type").and_then(|t| t.as_str());
+            let event_id_top = v.get("event_id").and_then(|e| e.as_str()).unwrap_or("");
+            // Undecryptable incoming message (missing room key), not redacted: show a 🔒
+            // placeholder instead of dropping it silently; it backfills into the real
+            // message when the key arrives (spawn_room_key_watcher re-pulls the timeline).
+            if ty == Some("m.room.encrypted") && !redacts.contains_key(event_id_top) {
+                if let Some(utd) = utd_item(v, me) {
+                    return Some(utd);
+                }
+            }
+            if ty != Some("m.room.message") {
                 // Non-message events may still be a system notice (rename/member/etc.).
                 return system_item(v, me, is_dm);
             }
@@ -1525,12 +1853,47 @@ fn windows() -> &'static Mutex<std::collections::HashMap<String, TimelineWin>> {
     W.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+/// A short, stable code for the SDK's structured decryption-failure reason, so the 🔒
+/// placeholder (and screenshots from affected users) classify *why* a message couldn't be
+/// decrypted — the key signal for diagnosing intermittent UTDs (missing session vs
+/// ratchet-too-far vs Olm/identity mismatch). Mirrors `UnableToDecryptReason`.
+fn utd_reason_str(reason: &matrix_sdk::deserialized_responses::UnableToDecryptReason) -> &'static str {
+    use matrix_sdk::deserialized_responses::UnableToDecryptReason as R;
+    match reason {
+        R::Unknown => "unknown",
+        R::MalformedEncryptedEvent => "malformed_event",
+        R::MissingMegolmSession { .. } => "missing_megolm_session",
+        R::UnknownMegolmMessageIndex => "unknown_message_index",
+        R::MegolmDecryptionFailure => "megolm_decryption_failure",
+        R::PayloadDeserializationFailure => "payload_deserialization_failure",
+        R::MismatchedIdentityKeys => "mismatched_identity_keys",
+        R::SenderIdentityNotTrusted(_) => "sender_identity_not_trusted",
+    }
+}
+
 fn parse_chunk(
     chunk: &[matrix_sdk::deserialized_responses::TimelineEvent],
 ) -> Vec<serde_json::Value> {
+    use matrix_sdk::deserialized_responses::TimelineEventKind;
     chunk
         .iter()
-        .filter_map(|ev| serde_json::from_str(ev.raw().json().get()).ok())
+        .filter_map(|ev| {
+            let mut v: serde_json::Value = serde_json::from_str(ev.raw().json().get()).ok()?;
+            // Carry the SDK's structured UTD classification onto the event so `utd_item` can
+            // show *why* decryption failed. The plain raw→JSON path drops `ev.kind`'s utd_info.
+            if let TimelineEventKind::UnableToDecrypt { utd_info, .. } = &ev.kind {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert(
+                        "_bread_utd".to_owned(),
+                        serde_json::json!({
+                            "reason": utd_reason_str(&utd_info.reason),
+                            "sessionId": utd_info.session_id.as_deref().unwrap_or(""),
+                        }),
+                    );
+                }
+            }
+            Some(v)
+        })
         .collect()
 }
 
@@ -3245,7 +3608,7 @@ pub fn restore_and_list_rooms(
         use matrix_sdk::config::SyncSettings;
 
         let client =
-            build_restored_client(&base_url, &user_id, &device_id, &access_token, &store_path)
+            build_restored_client(&base_url, &user_id, &device_id, &access_token, None, &store_path)
                 .await?;
         client.sync_once(SyncSettings::default()).await.map_err(fail)?;
 
@@ -3284,7 +3647,7 @@ pub fn unlock_and_decrypt_latest(
         use matrix_sdk::{config::SyncSettings, room::MessagesOptions, ruma::RoomId};
 
         let client =
-            build_restored_client(&base_url, &user_id, &device_id, &access_token, &store_path)
+            build_restored_client(&base_url, &user_id, &device_id, &access_token, None, &store_path)
                 .await?;
         client.sync_once(SyncSettings::default()).await.map_err(fail)?;
 
@@ -3379,7 +3742,7 @@ pub fn decrypt_event(
         // build_restored_client's device-namespaced dir would open an empty store.
         let store_dir = native_session_dir(&store_path);
         let client = build_client_in_dir(
-            &base_url, &user_id, &device_id, &access_token, &store_dir, NATIVE_LOCK,
+            &base_url, &user_id, &device_id, &access_token, None, &store_dir, NATIVE_LOCK,
         )
         .await?;
 
@@ -3502,5 +3865,39 @@ mod tests {
         assert_eq!(store_key().as_deref(), Some("abc123"));
         set_store_key(String::new());
         assert_eq!(store_key(), None);
+    }
+
+    // An undecryptable incoming message must surface as a `utd` placeholder (so it's not
+    // silently dropped), and a normal message must NOT be treated as one.
+    #[test]
+    fn undecryptable_event_maps_to_utd_placeholder() {
+        let ev = serde_json::json!({
+            "type": "m.room.encrypted",
+            "event_id": "$abc",
+            "sender": "@satpal:example.org",
+            "origin_server_ts": 123,
+            "content": { "algorithm": "m.megolm.v1.aes-sha2", "session_id": "sess", "ciphertext": "…" },
+        });
+        let item = utd_item(&ev, "@me:example.org").expect("utd placeholder");
+        assert_eq!(item["system"], "utd");
+        assert_eq!(item["eventId"], "$abc");
+        assert_eq!(item["sender"], "@satpal:example.org");
+        assert_eq!(item["mine"], false);
+        assert_eq!(item["status"], "sent");
+        // No captured reason ⇒ empty; session id falls back to the encrypted content.
+        assert_eq!(item["utdReason"], "");
+        assert_eq!(item["utdSessionId"], "sess");
+
+        // With a captured `_bread_utd` (as parse_chunk injects), the reason passes through.
+        let mut ev2 = ev.clone();
+        ev2["_bread_utd"] =
+            serde_json::json!({ "reason": "missing_megolm_session", "sessionId": "sess2" });
+        let item2 = utd_item(&ev2, "@me:example.org").expect("utd placeholder");
+        assert_eq!(item2["utdReason"], "missing_megolm_session");
+        assert_eq!(item2["utdSessionId"], "sess2");
+
+        // A plaintext/decrypted message is not a UTD placeholder.
+        let msg = serde_json::json!({ "type": "m.room.message", "event_id": "$d", "sender": "@x:e" });
+        assert!(utd_item(&msg, "@me:e").is_none());
     }
 }

@@ -41,4 +41,14 @@ describe('parseSession', () => {
   it('ignores extra fields and returns only the known shape', () => {
     expect(parseSession(JSON.stringify({ ...valid, extra: 'x' }))).toEqual(valid);
   });
+
+  it('keeps a refreshToken when present', () => {
+    const withRefresh = { ...valid, refreshToken: 'r3fr3sh' };
+    expect(parseSession(JSON.stringify(withRefresh))).toEqual(withRefresh);
+  });
+
+  it('omits refreshToken when absent or wrong type (still parses)', () => {
+    expect(parseSession(JSON.stringify(valid))).toEqual(valid);
+    expect(parseSession(JSON.stringify({ ...valid, refreshToken: 123 }))).toEqual(valid);
+  });
 });

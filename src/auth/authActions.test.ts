@@ -43,11 +43,37 @@ describe('restoreStoredSession', () => {
     expect(store.clear).not.toHaveBeenCalled();
   });
 
-  it('clears a stale session and returns null when restore fails', async () => {
-    const call = jest.fn().mockRejectedValue(new Error('token revoked'));
+  // No sleeping in tests: retries are immediate.
+  const fast = { retries: 3, sleep: async () => {} };
+
+  it('clears and returns null only on the legacy-plaintext-store migration error', async () => {
+    const call = jest
+      .fn()
+      .mockRejectedValue(new Error('legacy-plaintext-store: re-login required for at-rest encryption'));
     const store = makeStore({ load: jest.fn().mockResolvedValue(STORED) });
-    expect(await restoreStoredSession(makeBridge(call), store)).toBeNull();
+    expect(await restoreStoredSession(makeBridge(call), store, fast)).toBeNull();
     expect(store.clear).toHaveBeenCalledTimes(1);
+  });
+
+  it('does NOT clear the session on a recoverable store/lock failure — stays signed in', async () => {
+    // A transient local failure must not wipe the session (that mints a new device / sprawl).
+    const call = jest.fn().mockRejectedValue(new Error('the database connection is closing'));
+    const store = makeStore({ load: jest.fn().mockResolvedValue(STORED) });
+    expect(await restoreStoredSession(makeBridge(call), store, fast)).toEqual(STORED);
+    expect(store.clear).not.toHaveBeenCalled();
+    // First attempt + the configured retries.
+    expect(call).toHaveBeenCalledTimes(fast.retries + 1);
+  });
+
+  it('returns the session as soon as a retry succeeds', async () => {
+    const call = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('store busy'))
+      .mockResolvedValueOnce({});
+    const store = makeStore({ load: jest.fn().mockResolvedValue(STORED) });
+    expect(await restoreStoredSession(makeBridge(call), store, fast)).toEqual(STORED);
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(store.clear).not.toHaveBeenCalled();
   });
 });
 

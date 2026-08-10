@@ -31,6 +31,8 @@ import { useFocusEffect } from '@react-navigation/native';
 import * as Clipboard from 'expo-clipboard';
 import * as MediaLibrary from 'expo-media-library/legacy';
 import { imageDims, renderPhotoJpeg } from './photoRender';
+import { isGifFilename } from './photoTrayState';
+import { utdPlaceholderText } from './utd';
 import FontAwesome5 from '@expo/vector-icons/FontAwesome5';
 import MaterialCommunityIcons from '@expo/vector-icons/MaterialCommunityIcons';
 import { useApp } from '../app/AppContext';
@@ -751,13 +753,47 @@ export function ChatScreen({ navigation, route }: Props) {
     );
   };
 
+  // Send a GIF byte-for-byte as `image/gif`. Running it through renderPhotoJpeg (like a
+  // normal photo) would re-encode it to a single static JPEG frame, killing the
+  // animation. expo-image animates the resulting image/gif in the bubble + media grid.
+  const sendGifFromUri = async ({
+    uri,
+    width,
+    height,
+    filename,
+    batchId,
+  }: {
+    uri: string;
+    width: number;
+    height: number;
+    filename: string;
+    batchId?: string;
+  }) => {
+    const base64 = await FileSystem.readAsStringAsync(uri, { encoding: 'base64' });
+    await sendBridge.call(
+      'sendImage',
+      { roomId, base64, mimetype: 'image/gif', width, height, filename, batchId },
+      60000,
+    );
+  };
+
   // Downscale + JPEG-compress one picked (library) photo, then send it as an m.image.
   const sendPhotoAsset = async (asset: MediaLibrary.Asset, batchId: string | undefined) => {
     // Instant preview from the asset itself (uri + known dims) — before the copy + upload.
     const echoId = addImageEcho(asset.uri, asset.width, asset.height, batchId);
     try {
       const src = await resolveAssetUri(asset);
-      await sendPhotoFromUri({ uri: src, filename: asset.filename ?? 'photo.jpg', batchId });
+      if (isGifFilename(asset.filename)) {
+        await sendGifFromUri({
+          uri: src,
+          width: asset.width,
+          height: asset.height,
+          filename: asset.filename ?? 'image.gif',
+          batchId,
+        });
+      } else {
+        await sendPhotoFromUri({ uri: src, filename: asset.filename ?? 'photo.jpg', batchId });
+      }
     } catch (e) {
       Alert.alert('Could not send photo', String(e));
     } finally {
@@ -1828,7 +1864,9 @@ function TimeSeparator({ ts }: { ts: number }) {
 
 function SystemNotice({ message }: { message: Message }) {
   const text =
-    message.system === 'rename'
+    message.system === 'utd'
+      ? utdPlaceholderText(message.utdReason)
+      : message.system === 'rename'
       ? renameNoticeText(message.mine, message.sender, message.body)
       : message.system === 'avatar'
       ? avatarNoticeText(message.mine, message.sender)
@@ -2088,7 +2126,10 @@ function ReplyContext({
 }) {
   const status = replyStatusText(replierMine, replierName, reply.mine, targetName);
   return (
-    <View style={[styles.replyContext, mine ? styles.replyContextMine : styles.replyContextTheirs]}>
+    <View
+      testID="reply-context"
+      style={[styles.replyContext, mine ? styles.replyContextMine : styles.replyContextTheirs]}
+    >
       <View style={styles.replyStatusRow}>
         <Icon name="corner-up-left" size={11} color={colors.text.tertiary} />
         <Text variant="meta" color={colors.text.tertiary} numberOfLines={1} style={styles.replyStatusText}>
@@ -3564,7 +3605,11 @@ const styles = StyleSheet.create({
   // The quoted reply preview above a bubble.
   replyContext: { marginBottom: 3, maxWidth: 240 },
   replyContextMine: { alignItems: 'flex-end' },
-  replyContextTheirs: { alignItems: 'flex-start', marginLeft: 28 + spacing.xs },
+  // No avatar-gutter offset here: the reply preview lives inside `bubbleStack`, which
+  // already sits to the right of the avatar slot, so it aligns to the bubble's left
+  // edge on its own. (The `sender` name needs the offset because it's one level up in
+  // `bubbleCol`, before the avatar row.) Adding it here double-indents the preview.
+  replyContextTheirs: { alignItems: 'flex-start' },
   replyStatusRow: { flexDirection: 'row', alignItems: 'center', gap: 3, marginBottom: 2, marginHorizontal: 2 },
   replyStatusText: { flexShrink: 1 },
   // The quoted message as a soft rounded bubble (matching the composer preview and

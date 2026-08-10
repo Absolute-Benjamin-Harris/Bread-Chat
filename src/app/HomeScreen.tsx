@@ -36,7 +36,6 @@ export function HomeScreen({ navigation }: Props) {
           session={session}
           onNavChats={() => setTab('chats')}
           onOpenSettings={() => navigation.navigate('Settings')}
-          onOpenServerInfo={() => navigation.navigate('ServerInfo')}
           onOpenChangePassword={() => navigation.navigate('ChangePassword')}
           onLogout={onLogout}
         />

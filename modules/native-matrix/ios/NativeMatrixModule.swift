@@ -140,16 +140,17 @@ public class NativeMatrixModule: Module {
   // decrypt an event_id_only push while the app is killed. Best-effort (a failure here
   // only degrades notifications to generic text; it must never fail the auth flow). Also
   // purges the legacy plaintext UserDefaults copy from earlier builds.
-  private func persistSessionForNSE(baseUrl: String, userId: String, deviceId: String, accessToken: String) {
+  private func persistSessionForNSE(baseUrl: String, userId: String, deviceId: String, accessToken: String, refreshToken: String = "") {
     guard !accessToken.isEmpty, let group = sharedAccessGroup(),
           let data = try? JSONSerialization.data(withJSONObject: [
-            "baseUrl": baseUrl, "userId": userId, "deviceId": deviceId, "accessToken": accessToken,
+            "baseUrl": baseUrl, "userId": userId, "deviceId": deviceId,
+            "accessToken": accessToken, "refreshToken": refreshToken,
           ]) else { return }
     keychainWrite(account: Self.nseSessionAccount, group: group, data: data)
     UserDefaults(suiteName: "group.chat.bread.app")?.removeObject(forKey: "session")
   }
 
-  // Same, from a native{Login,Register} result JSON ({userId, deviceId, accessToken}).
+  // Same, from a native{Login,Register} result JSON ({userId, deviceId, accessToken, refreshToken}).
   private func persistSessionForNSE(fromResult result: String, baseUrl: String) {
     guard let d = result.data(using: .utf8),
           let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
@@ -157,7 +158,8 @@ public class NativeMatrixModule: Module {
       baseUrl: baseUrl,
       userId: (o["userId"] as? String) ?? "",
       deviceId: (o["deviceId"] as? String) ?? "",
-      accessToken: (o["accessToken"] as? String) ?? "")
+      accessToken: (o["accessToken"] as? String) ?? "",
+      refreshToken: (o["refreshToken"] as? String) ?? "")
   }
 
   private func handleCall(method: String, paramsJson: String, promise: Promise) {
@@ -190,11 +192,12 @@ public class NativeMatrixModule: Module {
               guard let baseUrl = p["baseUrl"] as? String, let userId = p["userId"] as? String, let deviceId = p["deviceId"] as? String, let accessToken = p["accessToken"] as? String else {
                 promise.reject("E_BADARGS", "restoreSession: missing params"); return
               }
-              try resumeSession(baseUrl: baseUrl, userId: userId, deviceId: deviceId, accessToken: accessToken, storePath: sp)
+              let refreshToken = (p["refreshToken"] as? String) ?? ""
+              try resumeSession(baseUrl: baseUrl, userId: userId, deviceId: deviceId, accessToken: accessToken, refreshToken: refreshToken, storePath: sp)
               // Persist the session into the shared Keychain so the NSE can decrypt pushes
               // while the app is killed. (The standalone saveSessionForNSE RPC is orphaned
               // post-flip; doing it here guarantees it runs on every session establishment.)
-              self.persistSessionForNSE(baseUrl: baseUrl, userId: userId, deviceId: deviceId, accessToken: accessToken)
+              self.persistSessionForNSE(baseUrl: baseUrl, userId: userId, deviceId: deviceId, accessToken: accessToken, refreshToken: refreshToken)
               promise.resolve("{\"ok\":true}")
             default: // logout
               promise.resolve(try nativeLogout(storePath: sp))
@@ -211,6 +214,7 @@ public class NativeMatrixModule: Module {
           "userId": (p["userId"] as? String) ?? "",
           "deviceId": (p["deviceId"] as? String) ?? "",
           "accessToken": (p["accessToken"] as? String) ?? "",
+          "refreshToken": (p["refreshToken"] as? String) ?? "",
         ]
         guard let group = self.sharedAccessGroup(),
               let data = try? JSONSerialization.data(withJSONObject: session) else {

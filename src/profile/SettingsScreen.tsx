@@ -1,31 +1,316 @@
-import React from 'react';
-import { StyleSheet, View } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import React, { useState } from 'react';
+import {
+  ActivityIndicator,
+  Modal,
+  ScrollView,
+  StyleSheet,
+  TextInput,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import { initialWindowMetrics, SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import * as Clipboard from 'expo-clipboard';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { AppStackParamList } from '../app/AppNavigator';
-import { colors, Icon, spacing, Text } from '../theme';
+import { colors, Icon, radius, spacing, Surface, Text } from '../theme';
+import { useApp } from '../app/AppContext';
 import { ScreenHeader } from './ScreenHeader';
+import { DebugConnection, DebugInfo, deletedSessionsMessage, formatDebugReport } from './debugReport';
 
 type Props = NativeStackScreenProps<AppStackParamList, 'Settings'>;
 
-// Settings, pushed from Profile. Intentionally empty for now — a placeholder the
-// real preferences will grow into.
+// Reachability + round-trip latency to the homeserver: a few quick GETs to the
+// unauthenticated /versions endpoint (median of what succeeds). Surfaces the mobile
+// "slow/flaky transport" symptom in the report.
+async function pingServer(homeserver: string): Promise<DebugConnection> {
+  const url = homeserver.replace(/\/+$/, '') + '/_matrix/client/versions';
+  const times: number[] = [];
+  for (let i = 0; i < 3; i++) {
+    const t0 = Date.now();
+    try {
+      const res = await fetch(url, { method: 'GET' });
+      if (res.ok) times.push(Date.now() - t0);
+    } catch {
+      /* unreachable — leave it out */
+    }
+  }
+  if (times.length === 0) return { reachable: false, latencyMs: null };
+  times.sort((a, b) => a - b);
+  return { reachable: true, latencyMs: times[Math.floor(times.length / 2)] };
+}
+
+// Settings, pushed from Profile. Currently hosts the Diagnostics tool: a one-tap
+// snapshot of connection + encryption health that a user can copy and send to us to
+// help classify decryption failures. Metadata only — no message content or tokens.
 export function SettingsScreen({ navigation }: Props) {
+  const { bridge } = useApp();
+  const [loading, setLoading] = useState(false);
+  const [report, setReport] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  // "Log out other sessions" — password-gated cleanup of this account's device sprawl.
+  const [showPw, setShowPw] = useState(false);
+  const [password, setPassword] = useState('');
+  const [pwBusy, setPwBusy] = useState(false);
+  const [pwResult, setPwResult] = useState<string | null>(null);
+
+  const closePw = () => {
+    setShowPw(false);
+    setPassword('');
+    setPwResult(null);
+    setPwBusy(false);
+  };
+
+  const logoutOthers = async () => {
+    if (pwBusy || !password) return;
+    setPwBusy(true);
+    setPwResult(null);
+    try {
+      const r = await bridge.call<{ deleted: number }>('deleteOtherDevices', { password });
+      setPwResult(deletedSessionsMessage(r.deleted));
+      setPassword('');
+    } catch (e) {
+      setPwResult(`Couldn't remove sessions — check your password.\n${String(e)}`);
+    } finally {
+      setPwBusy(false);
+    }
+  };
+
+  const runDiagnostics = async () => {
+    if (loading) return;
+    setLoading(true);
+    try {
+      const info = await bridge.call<DebugInfo>('getDebugInfo', {});
+      const conn = await pingServer(info.homeserver);
+      setReport(formatDebugReport(info, conn, Date.now()));
+    } catch (e) {
+      setReport(`Couldn't gather diagnostics:\n${String(e)}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const copy = async () => {
+    if (!report) return;
+    await Clipboard.setStringAsync(report);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
+
+  const close = () => {
+    setReport(null);
+    setCopied(false);
+  };
+
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
       <ScreenHeader title="Settings" onBack={() => navigation.goBack()} />
-      <View style={styles.empty}>
-        <Icon name="settings" size={40} color={colors.text.tertiary} />
-        <Text variant="body" color={colors.text.secondary} style={styles.emptyText}>
-          Nothing here yet.
+      <View style={styles.body}>
+        <Surface variant="elevated" style={styles.card}>
+          <TouchableOpacity
+            style={styles.row}
+            onPress={() => navigation.navigate('ServerInfo')}
+            activeOpacity={0.7}
+            accessibilityRole="button"
+            accessibilityLabel="Server info"
+            testID="settings-server-info"
+          >
+            <Icon name="server" size={20} color={colors.text.secondary} />
+            <Text variant="body" style={styles.rowLabel}>
+              Server Info
+            </Text>
+            <Icon name="chevron-right" size={18} color={colors.text.tertiary} />
+          </TouchableOpacity>
+        </Surface>
+
+        <Text variant="label" color={colors.text.tertiary} style={[styles.sectionLabel, styles.sectionGap]}>
+          Diagnostics
+        </Text>
+        <Surface variant="elevated" style={styles.card}>
+          <TouchableOpacity
+            style={styles.row}
+            onPress={runDiagnostics}
+            disabled={loading}
+            activeOpacity={0.7}
+            accessibilityRole="button"
+            accessibilityLabel="Run diagnostics"
+          >
+            <Icon name="activity" size={20} color={colors.text.secondary} />
+            <Text variant="body" style={styles.rowLabel}>
+              Run diagnostics
+            </Text>
+            {loading ? (
+              <ActivityIndicator color={colors.text.tertiary} />
+            ) : (
+              <Icon name="chevron-right" size={18} color={colors.text.tertiary} />
+            )}
+          </TouchableOpacity>
+          <View style={styles.divider} />
+          <TouchableOpacity
+            style={styles.row}
+            onPress={() => {
+              setPwResult(null);
+              setShowPw(true);
+            }}
+            activeOpacity={0.7}
+            accessibilityRole="button"
+            accessibilityLabel="Log out other sessions"
+          >
+            <Icon name="log-out" size={20} color={colors.text.secondary} />
+            <Text variant="body" style={styles.rowLabel}>
+              Log out other sessions
+            </Text>
+            <Icon name="chevron-right" size={18} color={colors.text.tertiary} />
+          </TouchableOpacity>
+        </Surface>
+        <Text variant="meta" color={colors.text.tertiary} style={styles.hint}>
+          Diagnostics gathers connection + encryption health you can copy and send to us —
+          no message content or passwords. "Log out other sessions" removes your old devices
+          (keeping this one), which helps fix missing messages.
         </Text>
       </View>
+
+      {/* Password-gated device cleanup. Matrix requires re-auth to delete devices. */}
+      <Modal visible={showPw} animationType="fade" transparent onRequestClose={closePw}>
+        <View style={styles.pwBackdrop}>
+          <Surface variant="elevated" style={styles.pwCard}>
+            <Text variant="heading">Log out other sessions</Text>
+            <Text variant="meta" color={colors.text.secondary} style={styles.pwHint}>
+              Signs out and removes all your other devices, keeping this one. Enter your
+              password to confirm.
+            </Text>
+            <TextInput
+              style={styles.pwInput}
+              secureTextEntry
+              autoFocus
+              placeholder="Password"
+              placeholderTextColor={colors.text.tertiary}
+              value={password}
+              onChangeText={setPassword}
+              onSubmitEditing={logoutOthers}
+            />
+            {pwResult ? (
+              <Text variant="meta" color={colors.text.secondary} style={styles.pwResult}>
+                {pwResult}
+              </Text>
+            ) : null}
+            <View style={styles.pwActions}>
+              <TouchableOpacity onPress={closePw} accessibilityRole="button" hitSlop={8}>
+                <Text variant="body" color={colors.text.secondary}>
+                  {pwResult && !pwBusy ? 'Done' : 'Cancel'}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={logoutOthers}
+                disabled={pwBusy || !password}
+                accessibilityRole="button"
+                hitSlop={8}
+              >
+                {pwBusy ? (
+                  <ActivityIndicator color={colors.accent.coral} />
+                ) : (
+                  <Text variant="bodyStrong" color={password ? colors.accent.coral : colors.text.tertiary}>
+                    Log out others
+                  </Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </Surface>
+        </View>
+      </Modal>
+
+      <Modal visible={report != null} animationType="slide" onRequestClose={close}>
+        {/* A Modal renders outside the root SafeAreaProvider, so it needs (a) its own
+            opaque background — the root texture doesn't show through, else it's white — and
+            (b) a nested provider seeded with initialWindowMetrics, or the header/back button
+            sits under the status bar (clock) and can't be tapped. */}
+        <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+          <SafeAreaView style={styles.modalSafe} edges={['top', 'bottom']}>
+            <ScreenHeader title="Diagnostics" onBack={close} />
+            <ScrollView contentContainerStyle={styles.reportBody}>
+              <Text style={styles.mono} color={colors.text.primary}>
+                {report}
+              </Text>
+            </ScrollView>
+            <TouchableOpacity
+              style={styles.copyBtn}
+              onPress={copy}
+              activeOpacity={0.85}
+              accessibilityRole="button"
+              accessibilityLabel="Copy diagnostics"
+            >
+              <Icon name={copied ? 'check' : 'copy'} size={18} color={colors.text.onAccent} />
+              <Text variant="bodyStrong" color={colors.text.onAccent} style={styles.copyText}>
+                {copied ? 'Copied' : 'Copy'}
+              </Text>
+            </TouchableOpacity>
+          </SafeAreaView>
+        </SafeAreaProvider>
+      </Modal>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  safe: { flex: 1 }, // transparent — the app-root texture shows through
-  empty: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: spacing.md },
-  emptyText: { marginTop: spacing.xs },
+  safe: { flex: 1 },
+  modalSafe: { flex: 1, backgroundColor: colors.bg.primary },
+  body: { paddingHorizontal: spacing.xl, paddingTop: spacing.md },
+  sectionLabel: {
+    textTransform: 'uppercase',
+    marginBottom: spacing.sm,
+    marginLeft: spacing.xs,
+  },
+  sectionGap: { marginTop: spacing.lg },
+  card: { padding: 0, overflow: 'hidden' },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingVertical: spacing.md,
+    paddingHorizontal: spacing.md,
+  },
+  rowLabel: { flex: 1 },
+  divider: { height: StyleSheet.hairlineWidth, backgroundColor: colors.bg.divider, marginLeft: 48 },
+  hint: { marginTop: spacing.sm, marginLeft: spacing.xs, lineHeight: 18 },
+  pwBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.6)',
+    justifyContent: 'center',
+    padding: spacing.xl,
+  },
+  pwCard: { padding: spacing.lg, gap: spacing.sm, borderRadius: radius.lg },
+  pwHint: { lineHeight: 18 },
+  pwInput: {
+    marginTop: spacing.xs,
+    backgroundColor: colors.bg.secondary,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    color: colors.text.primary,
+    fontSize: 16,
+  },
+  pwResult: { marginTop: spacing.xs, lineHeight: 18 },
+  pwActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: spacing.xl,
+    marginTop: spacing.sm,
+  },
+  reportBody: { padding: spacing.lg },
+  mono: {
+    fontFamily: 'Courier',
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  copyBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.xs,
+    margin: spacing.lg,
+    paddingVertical: spacing.md,
+    borderRadius: radius.md,
+    backgroundColor: colors.accent.coral,
+  },
+  copyText: {},
 });

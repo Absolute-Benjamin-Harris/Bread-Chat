@@ -93,6 +93,7 @@ pub fn rpc_call(method: String, params_json: String) -> Result<String, CoreError
                 req(&p, "userId", m)?,
                 req(&p, "deviceId", m)?,
                 req(&p, "accessToken", m)?,
+                opt(&p, "refreshToken").unwrap_or_default(),
                 req(&p, "storePath", m)?,
             )?;
             Ok(r#"{"started":true}"#.to_string())
@@ -103,6 +104,7 @@ pub fn rpc_call(method: String, params_json: String) -> Result<String, CoreError
                 req(&p, "userId", m)?,
                 req(&p, "deviceId", m)?,
                 req(&p, "accessToken", m)?,
+                opt(&p, "refreshToken").unwrap_or_default(),
                 req(&p, "storePath", m)?,
             )?;
             Ok(r#"{"resumed":true}"#.to_string())
@@ -134,6 +136,8 @@ pub fn rpc_call(method: String, params_json: String) -> Result<String, CoreError
             req(&p, "newPassword", m)?,
         ),
         "getCryptoStatus" => crate::get_crypto_status(),
+        "getDebugInfo" => crate::get_debug_info(),
+        "deleteOtherDevices" => crate::delete_other_devices(req(&p, "password", m)?),
         "unlockLive" | "unlockWithPin" => crate::unlock_live(req(&p, "pin", m)?),
         "unlockAndDecryptLatest" => crate::unlock_and_decrypt_latest(
             req(&p, "baseUrl", m)?,

@@ -42,7 +42,6 @@ export function ProfileScreen({
   session,
   onNavChats,
   onOpenSettings,
-  onOpenServerInfo,
   onOpenChangePassword,
   onLogout,
 }: {
@@ -50,7 +49,6 @@ export function ProfileScreen({
   session: Session;
   onNavChats: () => void;
   onOpenSettings: () => void;
-  onOpenServerInfo: () => void;
   onOpenChangePassword: () => void;
   onLogout: () => void;
 }) {
@@ -119,13 +117,6 @@ export function ProfileScreen({
         </View>
 
         <Surface variant="elevated" style={styles.card}>
-          <MenuRow
-            icon="server"
-            label="Server Info"
-            onPress={onOpenServerInfo}
-            testID="profile-server-info"
-          />
-          <Divider />
           <MenuRow icon="settings" label="Settings" onPress={onOpenSettings} testID="profile-settings" />
           <Divider />
           <MenuRow
