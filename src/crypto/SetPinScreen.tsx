@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { MatrixBridge } from '../bridge/MatrixBridge';
 import { AuthScreen, ErrorText, Field, PrimaryButton } from '../auth/ui';
+import { friendlyAuthError } from '../auth/authErrors';
 import { colors, spacing, Text } from '../theme';
 import { pinsMatch } from './pin';
 
@@ -33,7 +34,7 @@ export function SetPinScreen({
       await bridge.call('bootstrapSecureBackup', { pin, password });
       onDone();
     } catch (e) {
-      setError(String((e as Error)?.message ?? e));
+      setError(friendlyAuthError(e, 'setPin'));
     } finally {
       setBusy(false);
     }

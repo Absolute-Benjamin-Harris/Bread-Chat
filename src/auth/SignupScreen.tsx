@@ -4,6 +4,7 @@ import { colors, spacing, Text } from '../theme';
 import { normalizeUsername } from '../matrix/userId';
 import { validateSignup } from './signupValidation';
 import { AuthScreen, ErrorText, Field, PrimaryButton } from './ui';
+import { friendlyAuthError } from './authErrors';
 
 export function SignupScreen({
   onSubmit,
@@ -29,7 +30,7 @@ export function SignupScreen({
     try {
       await onSubmit(v.url, token.trim(), normalizeUsername(username), password);
     } catch (e) {
-      setError(String((e as Error)?.message ?? e));
+      setError(friendlyAuthError(e, 'signup'));
     } finally {
       setBusy(false);
     }

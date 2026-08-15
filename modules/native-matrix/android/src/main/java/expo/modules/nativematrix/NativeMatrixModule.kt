@@ -2,6 +2,7 @@ package expo.modules.nativematrix
 
 import android.content.Intent
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.util.Base64
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
@@ -97,14 +98,25 @@ class NativeMatrixModule : Module() {
         @Suppress("DEPRECATION") intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
           ?: emptyList()
     }
-    val isImage = (intent.type ?: "").startsWith("image/") ||
-      uris.any { (appContext.reactContext?.contentResolver?.getType(it) ?: "").startsWith("image/") }
-    val images = if (isImage) uris.mapNotNull { copyShareToCache(it) } else emptyList()
+    // Split the shared uris into images (downscaled + re-encoded before upload) and everything
+    // else (arbitrary files → m.file, sent byte-for-byte with their real name + mimetype).
+    val ctx = appContext.reactContext
+    val images = ArrayList<String>()
+    val files = JSONArray()
+    for (uri in uris) {
+      val mime = ctx?.contentResolver?.getType(uri) ?: (intent.type ?: "")
+      if (mime.startsWith("image/")) {
+        copyShareToCache(uri)?.let { images.add(it) }
+      } else {
+        copyFileShareToCache(uri, mime)?.let { files.put(it) }
+      }
+    }
 
-    if (text.isEmpty() && images.isEmpty()) return null
+    if (text.isEmpty() && images.isEmpty() && files.length() == 0) return null
     return JSONObject()
       .put("text", text)
       .put("images", JSONArray(images))
+      .put("files", files)
       .toString()
   }
 
@@ -123,6 +135,50 @@ class NativeMatrixModule : Module() {
     } catch (e: Throwable) {
       null
     }
+  }
+
+  // Copy a shared non-image content:// uri into a private cache file we control, preserving its
+  // display name (so the recipient sees the real filename) and resolving its mimetype. Returns a
+  // {uri, name, mimetype} object for the `files` array (or null if unreadable). Mirrors the iOS
+  // Share Extension's arbitrary-file branch.
+  private fun copyFileShareToCache(uri: Uri, mime: String): JSONObject? {
+    val ctx = appContext.reactContext ?: return null
+    return try {
+      val name = queryDisplayName(uri) ?: "file"
+      val mimetype = mime.ifEmpty { "application/octet-stream" }
+      val dir = File(ctx.cacheDir, "shared").apply { mkdirs() }
+      // Keep the real name but namespace it so concurrent shares of same-named files don't collide.
+      val out = File(dir, "share-${System.currentTimeMillis()}-${uri.hashCode()}-$name")
+      ctx.contentResolver.openInputStream(uri)?.use { input ->
+        out.outputStream().use { input.copyTo(it) }
+      } ?: return null
+      JSONObject()
+        .put("uri", Uri.fromFile(out).toString())
+        .put("name", name)
+        .put("mimetype", mimetype)
+    } catch (e: Throwable) {
+      null
+    }
+  }
+
+  // Resolve a content:// uri's human-readable filename via OpenableColumns, falling back to the
+  // last path segment. Null only if nothing usable is available.
+  private fun queryDisplayName(uri: Uri): String? {
+    val ctx = appContext.reactContext ?: return null
+    try {
+      ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+        if (c.moveToFirst()) {
+          val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+          if (idx >= 0) {
+            val name = c.getString(idx)
+            if (!name.isNullOrBlank()) return name
+          }
+        }
+      }
+    } catch (e: Throwable) {
+      /* fall through to the path segment */
+    }
+    return uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
   }
 
   private companion object {

@@ -29,6 +29,12 @@ tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 # StreamExt for the room-keys-received watcher (backfills undecryptable messages
 # when their key arrives). Version matches the one already in the SDK dep tree.
 futures-util = "0.3"
+# Crypto diagnostics: capture matrix-sdk-crypto tracing (olm decrypt failures, key
+# shares, unwedging) into an in-memory ring surfaced via the getCryptoLog RPC — the
+# discriminator for "key delivered but undecryptable" vs "key never arrived". Both
+# crates are already pinned in the SDK dep tree; this only makes them direct.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "registry"] }
 serde_json = "1"
 mime = "0.3"
 base64 = "0.22"

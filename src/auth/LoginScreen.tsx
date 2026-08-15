@@ -4,6 +4,7 @@ import { colors, spacing, Text } from '../theme';
 import { normalizeServerUrl } from './serverUrl';
 import { normalizeUsername } from '../matrix/userId';
 import { AuthScreen, ErrorText, Field, PrimaryButton } from './ui';
+import { friendlyAuthError } from './authErrors';
 
 export function LoginScreen({
   onSubmit,
@@ -28,7 +29,7 @@ export function LoginScreen({
     try {
       await onSubmit(norm.url, normalizeUsername(username), password);
     } catch (e) {
-      setError(String((e as Error)?.message ?? e));
+      setError(friendlyAuthError(e, 'login'));
     } finally {
       setBusy(false);
     }

@@ -6,12 +6,14 @@ import ReanimatedSwipeable, {
 } from 'react-native-gesture-handler/ReanimatedSwipeable';
 import Reanimated, { useAnimatedStyle, type SharedValue } from 'react-native-reanimated';
 import { MatrixBridge } from '../bridge/MatrixBridge';
-import { Badge, BOTTOM_NAV_SPACE, BottomNav, colors, Icon, NewChatButton, radius, spacing, Text } from '../theme';
+import { Badge, BOTTOM_NAV_SPACE, BottomNav, colors, Icon, LoadingState, NewChatButton, radius, spacing, Text } from '../theme';
 import { useRooms } from './useRooms';
+import { roomListState } from './loadingState';
 import { RoomSnapshot } from './types';
 import { RoomAction, roomActionSpec } from './roomActions';
 import { roomTitleWithNickname } from './nicknames';
 import { inviteListTitle, isDmRoom } from './directMessages';
+import { resyncRoomState } from './roomStateOverrides';
 import { UserAvatar } from '../profile/UserAvatar';
 import { isUnread, unreadChatCount } from './unread';
 import { formatListTime } from './messageTime';
@@ -29,7 +31,7 @@ export function RoomListScreen({
   onOpenRoom: (roomId: string, name: string) => void;
   onOpenProfile: () => void;
 }) {
-  const { rooms, syncState, refresh } = useRooms(bridge);
+  const { rooms, syncState, loaded, refresh } = useRooms(bridge);
   const writeBridge = bridge;
   const unread = unreadChatCount(rooms);
 
@@ -54,6 +56,21 @@ export function RoomListScreen({
   };
 
   const connecting = syncState !== 'PREPARED' && syncState !== 'SYNCING' && syncState !== 'CATCHUP';
+  // Safety net against an indefinite loading screen: a quiet new account may emit its first
+  // (and only) sync before this screen mounts to hear it, so `connecting` would never clear
+  // and an empty list would spin forever. Once the room pull has resolved, give the sync a
+  // brief grace, then treat it as settled so "No chats yet" can show.
+  const [syncGraceOver, setSyncGraceOver] = useState(false);
+  useEffect(() => {
+    if (!loaded) return;
+    const t = setTimeout(() => setSyncGraceOver(true), 2000);
+    return () => clearTimeout(t);
+  }, [loaded]);
+  const listState = roomListState({
+    itemCount: rooms.length,
+    loaded,
+    connecting: connecting && !syncGraceOver,
+  });
 
   const openOrJoin = async (room: RoomSnapshot) => {
     if (room.membership === 'invite') {
@@ -63,6 +80,11 @@ export function RoomListScreen({
         // joining failed; leave it in the list to retry
         return;
       }
+      // Accepting an invite: pull the chat's state (background/theme/nickname set before we
+      // joined) directly from the server, since the homeserver's /sync doesn't deliver pre-join
+      // custom state. Fire-and-forget with retries — the join needs a moment to propagate — so
+      // opening the room isn't blocked; the override surfaces the info once it lands.
+      void resyncRoomState(writeBridge, room.roomId, 3).catch(() => {});
     }
     onOpenRoom(room.roomId, roomTitleWithNickname(room, room.nicknames));
   };
@@ -116,11 +138,13 @@ export function RoomListScreen({
           </>
         }
         ListEmptyComponent={
-          !connecting ? (
+          listState === 'loading' ? (
+            <LoadingState label="Loading chats…" />
+          ) : (
             <Text variant="body" color={colors.text.tertiary} style={styles.empty}>
               No chats yet. Tap the 🍞 below to start one.
             </Text>
-          ) : null
+          )
         }
         renderItem={({ item }) => (
           <SwipeableRoomRow

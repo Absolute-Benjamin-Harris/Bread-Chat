@@ -17,6 +17,7 @@ import { nativeBridge } from './src/bridge/nativeMatrix';
 import { RootNavigator } from './src/app/RootNavigator';
 import { navigationRef } from './src/app/navigationRef';
 import { useCrypto } from './src/crypto/useCrypto';
+import { useForegroundCryptoRefresh } from './src/crypto/useForegroundCryptoRefresh';
 import { colors, GradientSpinner, TextureBackground } from './src/theme';
 
 // Transparent scenes so the app-root TextureBackground shows through; brand accent
@@ -38,6 +39,8 @@ export default function App() {
   const bridge = useMemo(() => nativeBridge(), []);
   const { state, login, register, logout } = useAuth(bridge);
   const { needs, refresh: refreshCrypto } = useCrypto(bridge, state.status === 'signedIn');
+  // On foregrounding, reload crypto state the NSE / share extension wrote while away.
+  useForegroundCryptoRefresh(bridge, state.status === 'signedIn');
   const [cryptoSkipped, setCryptoSkipped] = useState(false);
 
   // Signed in, but useCrypto hasn't reported yet → show the splash, not a PIN gate.

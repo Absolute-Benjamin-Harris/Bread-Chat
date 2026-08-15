@@ -83,7 +83,10 @@ export interface Message {
     | 'subgroup-created'
     | 'subgroup-joined'
     | 'removed'
+    | 'rsvp'
     | 'utd';
+  // For an 'rsvp' notice: the response, with `body` carrying the event name.
+  rsvp?: 'going' | 'declined';
   // For 'utd' placeholders: the SDK's structured decryption-failure reason code (e.g.
   // 'missing_megolm_session') + the megolm session id — surfaced on the placeholder so an
   // affected user's screenshot classifies *why* the message couldn't be decrypted.
@@ -125,6 +128,9 @@ export interface Message {
   // file (`resolveAudio`) and plays it inline. `durationMs` drives the bubble's
   // scrubber + time label.
   audio?: { durationMs: number; mimetype: string };
+  // Set for an `m.file` message (a shared document / arbitrary file). Tapping resolves the
+  // bytes (resolveFile) to a temp file and opens the OS preview/share sheet (view + save).
+  file?: { name: string; size: number; mimetype: string };
   // Set when this message is a reply — a preview of the message it points at,
   // rendered above the bubble and tappable to jump to the original.
   replyTo?: ReplyPreview;
@@ -140,4 +146,8 @@ export interface Message {
   // the sticker renders bigger for everyone. 'standard' (a normal tap) is omitted;
   // only a held 'large' is marked.
   emojiSize?: 'large';
+  // Set for a chat-event announcement (app.breadchat.event): rendered as an interactive
+  // event bubble (name + start time + RSVP). RSVPs are this message's `reactions` (keys
+  // `rsvp:going` | `rsvp:maybe` | `rsvp:declined`); see src/rooms/events.ts.
+  event?: { name: string; startsAt: number };
 }

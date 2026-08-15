@@ -129,12 +129,12 @@ describe('MessageActionsOverlay', () => {
     expect(onReact).not.toHaveBeenCalled();
   });
 
-  it('opens the photo-reaction camera without reacting or closing itself', async () => {
+  it('opens the photo-reaction prompt without reacting or closing itself', async () => {
     const { onReactImage, onReact, onClose, getByLabelText } = await setup();
     fireEvent.press(getByLabelText('React with a photo'));
     expect(onReactImage).toHaveBeenCalledTimes(1);
     expect(onReact).not.toHaveBeenCalled();
-    expect(onClose).not.toHaveBeenCalled(); // the parent drives the overlay→camera swap
+    expect(onClose).not.toHaveBeenCalled(); // the parent drives the take-vs-upload prompt
   });
 
   it('asks for more reactions without reacting or closing itself', async () => {

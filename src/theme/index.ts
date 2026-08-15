@@ -52,6 +52,7 @@ export { NewChatButton } from './components/NewChatButton';
 export { GradientGlowDisc } from './components/GradientGlowDisc';
 export { GradientGlowButton } from './components/GradientGlowButton';
 export { GradientSpinner } from './components/GradientSpinner';
+export { LoadingState } from './components/LoadingState';
 export { TextureBackground } from './components/TextureBackground';
 export { ChatBackground } from './components/ChatBackground';
 export { patternSource, PATTERN_SOURCES } from './backgroundAssets';

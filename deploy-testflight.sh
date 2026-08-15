@@ -48,9 +48,14 @@ echo "▶ pod install…"
 echo "▶ Archiving Release (a few minutes)…"
 rm -rf "$ARCHIVE"
 LOG=/tmp/breadchat_archive.log
+# CURRENT_PROJECT_VERSION=$NEXT so the NSE/share app-extension targets (which GENERATE
+# their Info.plist from build settings) get the SAME CFBundleVersion as the app — App
+# Store Connect rejects a build whose extension version differs from its parent app. The
+# app target ignores this (it uses a literal CFBundleVersion in BreadChat/Info.plist).
 if ! xcodebuild -workspace "$WORKSPACE" -scheme "$SCHEME" \
        -configuration Release -destination 'generic/platform=iOS' \
-       -archivePath "$ARCHIVE" -allowProvisioningUpdates archive \
+       -archivePath "$ARCHIVE" -allowProvisioningUpdates \
+       CURRENT_PROJECT_VERSION="$NEXT" archive \
        > "$LOG" 2>&1; then
   echo "❌ Archive FAILED:"; grep -E "error:" "$LOG" | tail -25
   echo "Full log: $LOG"; exit 1

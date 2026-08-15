@@ -105,6 +105,28 @@ describe('Bubble', () => {
     expect(ctx.alignItems).toBe('flex-end');
   });
 
+  // Optimistic send: my in-flight echo shows a "Sending…" indicator; a failed one
+  // shows a tappable "Failed" affordance that routes to the retry/discard handler.
+  it('shows a Sending… indicator on my in-flight message', async () => {
+    const { getByText } = await renderBubble({ mine: true, status: 'sending' });
+    expect(getByText('Sending…')).toBeTruthy();
+  });
+
+  it('does not show a status indicator on other people’s messages', async () => {
+    const { queryByText } = await renderBubble({ mine: false, status: 'sending' });
+    expect(queryByText('Sending…')).toBeNull();
+  });
+
+  it('calls onFailedPress when my failed message is tapped', async () => {
+    const onFailedPress = jest.fn();
+    const { getByText } = await renderBubble(
+      { mine: true, status: 'failed', eventId: '$e1' },
+      { onFailedPress },
+    );
+    fireEvent.press(getByText(/Failed/));
+    expect(onFailedPress).toHaveBeenCalledWith('$e1');
+  });
+
   it('opens the who-reacted popup when a sticker is tapped', async () => {
     const onReactionPress = jest.fn();
     const { getByLabelText } = await renderBubble(

@@ -1,7 +1,9 @@
 import {
   agoLabel,
   deletedSessionsMessage,
+  formatCryptoLogSection,
   formatDebugReport,
+  CRYPTO_LOG_TAIL,
   DebugInfo,
   DebugConnection,
 } from './debugReport';
@@ -84,5 +86,49 @@ describe('formatDebugReport', () => {
     const out = formatDebugReport(base, { reachable: false, latencyMs: null }, NOW);
     expect(out).toContain('reachable: NO');
     expect(out).not.toContain('ms)');
+  });
+
+  it('lists ping samples in request order so cold-vs-warm is visible', () => {
+    const out = formatDebugReport(
+      base,
+      { reachable: true, latencyMs: 45, samples: [412, 45, 41] },
+      NOW,
+    );
+    // Order preserved (cold first), not sorted like the median is.
+    expect(out).toContain('ping samples: 412 / 45 / 41 ms (1st opens a new connection)');
+  });
+
+  it('omits the samples line when absent or singular', () => {
+    expect(formatDebugReport(base, conn, NOW)).not.toContain('ping samples:');
+    expect(
+      formatDebugReport(base, { ...conn, samples: [120] }, NOW),
+    ).not.toContain('ping samples:');
+  });
+});
+
+describe('formatCryptoLogSection', () => {
+  it('is empty when there is no log (null, zero lines, or blank)', () => {
+    expect(formatCryptoLogSection(null)).toBe('');
+    expect(formatCryptoLogSection({ lines: 0, log: '' })).toBe('');
+    expect(formatCryptoLogSection({ lines: 2, log: '  \n ' })).toBe('');
+  });
+
+  it('appends a labelled section with every line when under the tail cap', () => {
+    const out = formatCryptoLogSection({ lines: 2, log: 'WARN olm decrypt failed\nDEBUG key shared' });
+    expect(out).toContain('-- crypto log (last 2 of 2) --');
+    expect(out).toContain('WARN olm decrypt failed');
+    expect(out).toContain('DEBUG key shared');
+    // Leading blank lines separate it from the report body it is appended to.
+    expect(out.startsWith('\n\n--')).toBe(true);
+  });
+
+  it('keeps only the tail when the log exceeds the cap, and says so', () => {
+    const total = CRYPTO_LOG_TAIL + 20;
+    const log = Array.from({ length: total }, (_, i) => `line ${i}`).join('\n');
+    const out = formatCryptoLogSection({ lines: total, log });
+    expect(out).toContain(`-- crypto log (last ${CRYPTO_LOG_TAIL} of ${total}) --`);
+    expect(out).not.toContain('line 19\n'); // rotated out (lines 0..19)
+    expect(out).toContain(`line ${total - 1}`); // newest kept
+    expect(out).toContain('line 20'); // oldest kept
   });
 });

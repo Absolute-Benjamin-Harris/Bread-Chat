@@ -4,6 +4,8 @@ import { Message } from './types';
 import { canLoadOlder } from './scrollback';
 import { Subgroup, parseSubgroups } from './subgroupModel';
 import { Mentions } from './mentions';
+import { EventWire } from './events';
+import { useRoomStateOverride } from './roomStateOverrides';
 
 type WindowResult = {
   messages: Message[];
@@ -52,6 +54,9 @@ export function useRoom(
   const [subgroups, setSubgroupsState] = useState<Subgroup[]>([]);
   const [firstUnreadId, setFirstUnreadId] = useState<string | null>(null);
   const [unreadCount, setUnreadCount] = useState(0);
+  // True once this room's timeline window has opened at least once — lets the screen
+  // show a loading spinner on entry instead of flashing the "No messages yet" empty state.
+  const [loaded, setLoaded] = useState(false);
   const atBottomRef = useRef(true);
 
   // Optimistic overrides for the shared room-state fields (quick reaction / theme /
@@ -93,6 +98,7 @@ export function useRoom(
     setSubgroupsState(o.subgroups !== undefined ? (JSON.parse(o.subgroups) as Subgroup[]) : sg);
     setFirstUnreadId(r.firstUnreadId ?? null);
     setUnreadCount(r.unreadCount ?? 0);
+    setLoaded(true);
   }, []);
 
   const open = useCallback(async () => {
@@ -129,6 +135,7 @@ export function useRoom(
   useEffect(() => {
     atBottomRef.current = true; // reset live-edge tracking when switching rooms
     optimistic.current = {}; // drop any pending overrides from the previous room
+    setLoaded(false); // re-enter the loading state until this room's window opens
     const off = readBridge.on('timeline-changed', (d) => {
       if ((d as any)?.roomId === roomId) void refresh(atBottomRef.current);
     });
@@ -171,10 +178,50 @@ export function useRoom(
     ) => {
       // In native-timeline mode, send via the native session too, so the native
       // timeline reflects it immediately (it emits timeline-changed on send).
-      await readBridge.call('sendMessage', { roomId, text, replyToEventId, emojiSize, mentions });
+      // Returns the server event id so the caller can reconcile its optimistic echo.
+      return await readBridge.call<{ eventId: string }>('sendMessage', {
+        roomId,
+        text,
+        replyToEventId,
+        emojiSize,
+        mentions,
+      });
     },
     [readBridge, roomId],
   );
+
+  // Create a chat event: posts the announcement into the timeline (renders as an event
+  // bubble). Returns the announcement's eventId (which RSVP reactions target).
+  const createEvent = useCallback(
+    async (name: string, startsAt: number) => {
+      return await readBridge.call<{ eventId: string }>('createEvent', { roomId, name, startsAt });
+    },
+    [readBridge, roomId],
+  );
+
+  // Edit an event (m.replace on the announcement) — updates its card for everyone while its
+  // RSVPs are preserved.
+  const editEvent = useCallback(
+    async (eventId: string, name: string, startsAt: number) => {
+      await readBridge.call('editEvent', { roomId, eventId, name, startsAt });
+    },
+    [readBridge, roomId],
+  );
+
+  // Delete an event (redacts the announcement — it becomes a "removed" notice + drops off the
+  // Events menu).
+  const deleteEvent = useCallback(
+    async (eventId: string) => {
+      await readBridge.call('deleteEvent', { roomId, eventId });
+    },
+    [readBridge, roomId],
+  );
+
+  // Enumerate the room's events (for the Events menu), each with its aggregated RSVP senders.
+  const getEvents = useCallback(async () => {
+    const res = await readBridge.call<{ events: EventWire[] }>('getEvents', { roomId });
+    return res?.events ?? [];
+  }, [readBridge, roomId]);
 
   // Edit a previously-sent message (m.replace). The host echoes the edit locally so
   // the new text + "edited" label appear immediately.
@@ -306,15 +353,28 @@ export function useRoom(
     [readBridge, roomId],
   );
 
+  // Merge any state recovered by resync straight from the server (when /sync didn't deliver
+  // pre-join custom state). The synced snapshot wins when it has a value; the override fills
+  // the gap. Applies across every screen since the override store is shared.
+  const override = useRoomStateOverride(roomId);
+  const mergedBackground = background || override.background || '';
+  const mergedThemeColor = themeColor || override.themeColor || '';
+  const mergedQuickReaction = quickReaction || override.quickReaction || '';
+  const mergedNicknames = override.nicknames ? { ...override.nicknames, ...nicknames } : nicknames;
+
   return {
     messages,
-    nicknames,
-    quickReaction,
-    themeColor,
-    background,
+    nicknames: mergedNicknames,
+    quickReaction: mergedQuickReaction,
+    themeColor: mergedThemeColor,
+    background: mergedBackground,
     subgroups,
     setSubgroups,
     send,
+    createEvent,
+    editEvent,
+    deleteEvent,
+    getEvents,
     edit,
     resend,
     bump,
@@ -334,5 +394,6 @@ export function useRoom(
     setAtBottom,
     firstUnreadId,
     unreadCount,
+    loaded,
   };
 }

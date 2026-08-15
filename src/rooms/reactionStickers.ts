@@ -44,7 +44,12 @@ export function stickersFromReactions(
   return out.slice(0, cap);
 }
 
-const EDGES: StickerEdge[] = ['top', 'right', 'bottom', 'left'];
+// Stickers scatter across three edges, never the one against the phone's edge: a
+// right-aligned (mine) bubble skips its `right` edge, a left-aligned bubble skips `left`.
+// So reactions always sit on the inner side and can't crowd the screen edge / nudge
+// the bubble out of alignment.
+const EDGES_MINE: StickerEdge[] = ['top', 'bottom', 'left'];
+const EDGES_THEIRS: StickerEdge[] = ['top', 'bottom', 'right'];
 
 export interface ReactionEdges {
   top: boolean;
@@ -55,8 +60,8 @@ export interface ReactionEdges {
 
 /** Which of the message's edges actually carry a sticker, so the caller can pad
  *  only where a sticker overhangs toward a neighbour (not on every reaction). */
-export function reactionEdges(seed: string, reactions: Reaction[]): ReactionEdges {
-  const edges = placeReactions(seed, stickersFromReactions(reactions).length).map((p) => p.edge);
+export function reactionEdges(seed: string, reactions: Reaction[], mine: boolean): ReactionEdges {
+  const edges = placeReactions(seed, stickersFromReactions(reactions).length, mine).map((p) => p.edge);
   return {
     top: edges.includes('top'),
     bottom: edges.includes('bottom'),
@@ -70,11 +75,12 @@ export function reactionEdges(seed: string, reactions: Reaction[]): ReactionEdge
  *  a pseudo-random edge + position along it (plus jitter/rotation) rather than an
  *  evenly-spaced slot, for a fun, chaotic look. The independent hash per index keeps
  *  neighbours from correlating; distinct sub-fields keep edge/pos/rot uncorrelated. */
-export function placeReactions(seed: string, count: number): StickerPlacement[] {
+export function placeReactions(seed: string, count: number, mine: boolean): StickerPlacement[] {
+  const edges = mine ? EDGES_MINE : EDGES_THEIRS;
   const out: StickerPlacement[] = [];
   for (let i = 0; i < count; i++) {
     const h = hashStr(`${seed}:${i}`);
-    const edge = EDGES[h % 4];
+    const edge = edges[h % 3];
     const pos = 8 + ((h >>> 2) % 85); // 8..92 percent along the edge (corner margin)
     const dx = ((h >>> 9) % 9) - 4; // -4..4 px
     const dy = ((h >>> 13) % 9) - 4; // -4..4 px

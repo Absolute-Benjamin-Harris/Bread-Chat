@@ -113,6 +113,13 @@ pub fn rpc_call(method: String, params_json: String) -> Result<String, CoreError
             crate::stop_session();
             Ok(r#"{"stopped":true}"#.to_string())
         }
+        // App-foreground hook: reload crypto state written by the NSE / share extension
+        // while backgrounded (cross-process store-lock generation check; never syncs).
+        "refreshCryptoState" => crate::refresh_crypto_state(),
+        // Crypto diagnostics: the captured matrix-sdk-crypto tracing ring (appended to
+        // the Diagnostics report) + a reset for a clean capture window before a repro.
+        "getCryptoLog" => crate::get_crypto_log(),
+        "clearCryptoLog" => crate::clear_crypto_log(),
         "nativeLogin" => crate::native_login(
             req(&p, "baseUrl", m)?,
             req(&p, "username", m)?,
@@ -197,10 +204,13 @@ pub fn rpc_call(method: String, params_json: String) -> Result<String, CoreError
                 mentions_json,
             )
         }
-        "sendImage" | "sendVideo" | "sendAudio" => {
+        // sendFile ships an arbitrary document: send_media → send_attachment infers m.file
+        // from the (non-media) mimetype.
+        "sendImage" | "sendVideo" | "sendAudio" | "sendFile" => {
             let fallback = match m {
                 "sendVideo" => "video.mp4",
                 "sendAudio" => "voice.m4a",
+                "sendFile" => "file",
                 _ => "image.jpg",
             };
             crate::send_media(
@@ -208,11 +218,15 @@ pub fn rpc_call(method: String, params_json: String) -> Result<String, CoreError
                 req(&p, "base64", m)?,
                 req(&p, "mimetype", m)?,
                 or(&p, "filename", fallback),
+                int_or(&p, "width", 0) as u32,
+                int_or(&p, "height", 0) as u32,
+                int_or(&p, "durationMs", 0),
                 // Video poster (sendVideo); images/audio send none.
                 or(&p, "thumbBase64", ""),
                 or(&p, "thumbMimetype", "image/jpeg"),
                 int_or(&p, "thumbWidth", 0) as u32,
                 int_or(&p, "thumbHeight", 0) as u32,
+                opt(&p, "replyToEventId"),
             )
         }
         "sendImageReaction" => crate::send_image_reaction(
@@ -298,6 +312,7 @@ pub fn rpc_call(method: String, params_json: String) -> Result<String, CoreError
         "resolveThumbnail" => crate::resolve_thumbnail(req(&p, "roomId", m)?, req(&p, "eventId", m)?),
         "resolveVideo" => crate::resolve_video(req(&p, "roomId", m)?, req(&p, "eventId", m)?),
         "resolveAudio" => crate::resolve_audio(req(&p, "roomId", m)?, req(&p, "eventId", m)?),
+        "resolveFile" => crate::resolve_file(req(&p, "roomId", m)?, req(&p, "eventId", m)?),
         // Both resolve a PLAIN mxc (reaction key / profile avatar) to a data URI.
         "resolveReactionImage" | "resolveAvatar" => {
             let mxc = opt(&p, "url").or_else(|| opt(&p, "mxc")).unwrap_or_default();
@@ -341,6 +356,50 @@ pub fn rpc_call(method: String, params_json: String) -> Result<String, CoreError
             or(&p, "name", ""),
         ),
         "getRoomMembers" => crate::get_room_members(req(&p, "roomId", m)?),
+        "createEvent" => {
+            crate::create_event(req(&p, "roomId", m)?, req(&p, "name", m)?, int_or(&p, "startsAt", 0))
+        }
+        "editEvent" => crate::edit_event(
+            req(&p, "roomId", m)?,
+            req(&p, "eventId", m)?,
+            req(&p, "name", m)?,
+            int_or(&p, "startsAt", 0),
+        ),
+        // Delete = redact the announcement (the event branch renders it removed + get_events
+        // drops it). Reuses remove_message.
+        "deleteEvent" => crate::remove_message(req(&p, "roomId", m)?, req(&p, "eventId", m)?),
+        "getEvents" => crate::get_events(req(&p, "roomId", m)?),
+        "refreshRoom" => crate::refresh_room(req(&p, "roomId", m)?),
+        "drainPendingMutes" => crate::drain_pending_mutes(req(&p, "storePath", m)?),
+
+        // Notification-action handlers for the Android killed-app path (the iOS handler calls
+        // the same core fns directly from Swift). The headless task passes the session +
+        // shared store path since no live client may be loaded.
+        "hasActiveSession" => Ok(json!({ "active": crate::has_active_session() }).to_string()),
+        "sendMessageExt" => crate::send_message_ext(
+            req(&p, "baseUrl", m)?,
+            req(&p, "userId", m)?,
+            req(&p, "deviceId", m)?,
+            req(&p, "accessToken", m)?,
+            req(&p, "storePath", m)?,
+            req(&p, "roomId", m)?,
+            req(&p, "body", m)?,
+        ),
+        "setRoomMutedExt" => crate::set_room_muted_ext(
+            req(&p, "baseUrl", m)?,
+            req(&p, "userId", m)?,
+            req(&p, "deviceId", m)?,
+            req(&p, "accessToken", m)?,
+            req(&p, "storePath", m)?,
+            req(&p, "roomId", m)?,
+            req_bool(&p, "muted", m)?,
+        ),
+        "recordPendingMute" => crate::record_pending_mute(
+            req(&p, "storePath", m)?,
+            req(&p, "roomId", m)?,
+            int_or(&p, "untilMs", 0),
+        )
+        .map(|_| String::new()),
         "inviteToRoom" => crate::invite_to_room(req(&p, "roomId", m)?, arr_json(&p, "userIds")),
         "kickFromRoom" => crate::kick_from_room(req(&p, "roomId", m)?, req(&p, "userId", m)?),
         "joinRoom" => crate::join_room(req(&p, "roomId", m)?),
@@ -358,5 +417,27 @@ pub fn rpc_call(method: String, params_json: String) -> Result<String, CoreError
         _ => Err(err(format!(
             "call: method '{m}' is not handled by the Rust dispatcher"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // refreshCryptoState must route to the handler (whose no-session guard fires in a
+    // test process) rather than fall through to the unknown-method arm — a routing typo
+    // here would silently disable the app-foreground crypto reload.
+    #[test]
+    fn refresh_crypto_state_is_routed() {
+        let CoreError::Failed { reason } =
+            rpc_call("refreshCryptoState".into(), "{}".into()).unwrap_err();
+        assert!(reason.contains("no session"), "expected the no-session guard, got: {reason}");
+    }
+
+    #[test]
+    fn unknown_method_falls_through_to_the_rejection_arm() {
+        let CoreError::Failed { reason } =
+            rpc_call("definitelyNotAMethod".into(), "{}".into()).unwrap_err();
+        assert!(reason.contains("not handled"), "got: {reason}");
     }
 }

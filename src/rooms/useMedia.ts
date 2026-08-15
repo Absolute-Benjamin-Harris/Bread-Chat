@@ -19,6 +19,8 @@ const videoFileCache = new Map<string, string>();
 const videoFileInflight = new Map<string, Promise<string>>();
 const audioFileCache = new Map<string, string>();
 const audioFileInflight = new Map<string, Promise<string>>();
+const fileCache = new Map<string, string>();
+const fileInflight = new Map<string, Promise<string>>();
 
 // Shared resolver for the two data-URI RPCs (`resolveMedia`, `resolveThumbnail`):
 // return the cache hit, join an in-flight request, or start one and cache it.
@@ -138,6 +140,50 @@ export function resolveAudioToFile(bridge: BridgeClient, roomId: string, eventId
       throw e;
     });
   audioFileInflight.set(eventId, p);
+  return p;
+}
+
+/** Sanitise a shared filename for use as a temp-file name (keep the extension so the OS
+ *  viewer/share sheet recognises the type). */
+function safeFileName(name: string): string {
+  const cleaned = (name || 'file').replace(/[/\\?%*:|"<>]/g, '_').replace(/\s+/g, ' ').trim();
+  return cleaned || 'file';
+}
+
+/**
+ * Download + decrypt an m.file's full bytes and write them to a temp file named after the
+ * original filename (so the OS preview/share sheet shows the right name + type). Returns the
+ * `file://` URI. Cached per event so re-tapping doesn't re-download. Generous timeout for a
+ * large document crossing the bridge as base64.
+ */
+export function resolveFileToFile(
+  bridge: BridgeClient,
+  roomId: string,
+  eventId: string,
+  filename: string,
+): Promise<string> {
+  const hit = fileCache.get(eventId);
+  if (hit) return Promise.resolve(hit);
+  const existing = fileInflight.get(eventId);
+  if (existing) return existing;
+  const p = bridge
+    .call<{ base64: string; mimetype: string; filename?: string }>('resolveFile', { roomId, eventId }, 180000)
+    .then(async (r) => {
+      const name = safeFileName(filename || r.filename || 'file');
+      // A per-event subdir so files with the same name from different events don't collide.
+      const dir = `${FileSystem.cacheDirectory}bread-file-${eventId.replace(/[^a-zA-Z0-9]/g, '')}/`;
+      await FileSystem.makeDirectoryAsync(dir, { intermediates: true }).catch(() => {});
+      const uri = `${dir}${name}`;
+      await FileSystem.writeAsStringAsync(uri, r.base64, { encoding: 'base64' });
+      fileCache.set(eventId, uri);
+      fileInflight.delete(eventId);
+      return uri;
+    })
+    .catch((e) => {
+      fileInflight.delete(eventId);
+      throw e;
+    });
+  fileInflight.set(eventId, p);
   return p;
 }
 

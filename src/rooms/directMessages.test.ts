@@ -14,6 +14,7 @@ import {
   mxidCandidate,
   nicknameNoticeText,
   quickReactionNoticeText,
+  rsvpNoticeText,
   removedNoticeText,
   renameNoticeText,
   themeNoticeText,
@@ -188,6 +189,19 @@ describe('meteorNoticeText', () => {
   it('attributes the upload', () => {
     expect(meteorNoticeText(false, '@sam:s')).toBe('sam sent a Meteor ☄️');
     expect(meteorNoticeText(true, '@me:s')).toBe('You sent a Meteor ☄️');
+  });
+});
+
+describe('rsvpNoticeText', () => {
+  it('phrases going / can’t-make, first- vs third-person, with the event name', () => {
+    expect(rsvpNoticeText(false, '@sam:s', 'going', 'Dinner')).toBe('sam is going to “Dinner”');
+    expect(rsvpNoticeText(true, '@me:s', 'going', 'Dinner')).toBe('You’re going to “Dinner”');
+    expect(rsvpNoticeText(false, '@sam:s', 'declined', 'Dinner')).toBe('sam can’t make “Dinner”');
+    expect(rsvpNoticeText(true, '@me:s', 'declined', 'Dinner')).toBe('You can’t make “Dinner”');
+  });
+
+  it('falls back to "the event" when the name is missing', () => {
+    expect(rsvpNoticeText(false, '@sam:s', 'going', '')).toBe('sam is going to the event');
   });
 });
 

@@ -29,6 +29,11 @@ class ShareViewController: UIViewController {
   private var sharedURL: String?           // a shared web link — shown as a rich LPLinkView
   private var sharedText: String = ""      // shared plain text (non-URL) — shown as a card
   private var imageData: [Data] = []
+  private struct SharedFile { let data: Data; let name: String; let mime: String }
+  private var sharedFiles: [SharedFile] = []
+  // Skip a file larger than this — the share extension has a tight memory budget and the bytes
+  // cross to the core as base64 (~1.33×).
+  private static let maxFileBytes = 50 * 1024 * 1024
 
   // The full body of the shared item to send (link and/or text), untouched by the user.
   private var sharedItemBody: String {
@@ -56,9 +61,12 @@ class ShareViewController: UIViewController {
     view.backgroundColor = Theme.bg
     overrideUserInterfaceStyle = .dark
     buildUI()
+    // Load the chat list immediately — it must NOT wait on (or be blocked by) shared-content
+    // parsing, or a slow/odd attachment would leave the picker empty.
+    restoreAndLoadRooms()
     loadSharedItems { [weak self] in
       self?.renderPreview()
-      self?.restoreAndLoadRooms()
+      self?.updateSendEnabled()
     }
   }
 
@@ -183,6 +191,28 @@ class ShareViewController: UIViewController {
       row.addArrangedSubview(UIView())
       previewContainer.addArrangedSubview(row)
     }
+    // A shared document → a compact card row (doc icon + filename), one per file.
+    for f in sharedFiles {
+      let fileRow = UIStackView()
+      fileRow.axis = .horizontal
+      fileRow.spacing = 10
+      fileRow.alignment = .center
+      let iconView = UIImageView(image: UIImage(systemName: "doc.fill"))
+      iconView.tintColor = Theme.textSecondary
+      iconView.contentMode = .scaleAspectFit
+      iconView.translatesAutoresizingMaskIntoConstraints = false
+      iconView.widthAnchor.constraint(equalToConstant: 22).isActive = true
+      iconView.heightAnchor.constraint(equalToConstant: 22).isActive = true
+      let name = UILabel()
+      name.text = f.name
+      name.numberOfLines = 1
+      name.lineBreakMode = .byTruncatingMiddle
+      name.font = .systemFont(ofSize: 15)
+      name.textColor = Theme.textPrimary
+      fileRow.addArrangedSubview(iconView)
+      fileRow.addArrangedSubview(name)
+      previewContainer.addArrangedSubview(fileRow)
+    }
     // A link may arrive as a URL attachment OR as plain text (e.g. YouTube) — render the
     // rich card for whichever, and show only any remaining non-URL text as a label.
     let (link, extra) = linkAndExtra()
@@ -197,7 +227,7 @@ class ShareViewController: UIViewController {
       label.textColor = (imageData.isEmpty && link == nil) ? Theme.textPrimary : Theme.textSecondary
       previewContainer.addArrangedSubview(label)
     }
-    previewContainer.isHidden = imageData.isEmpty && link == nil && extra.isEmpty
+    previewContainer.isHidden = imageData.isEmpty && sharedFiles.isEmpty && link == nil && extra.isEmpty
   }
 
   // Resolve the link to preview and any leftover text: prefer a URL attachment, else find a
@@ -293,7 +323,7 @@ class ShareViewController: UIViewController {
 
   @objc private func updateSendEnabled() {
     let hasMsg = !(messageField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    let hasItem = sharedURL != nil || !sharedText.isEmpty || !imageData.isEmpty
+    let hasItem = sharedURL != nil || !sharedText.isEmpty || !imageData.isEmpty || !sharedFiles.isEmpty
     sendButton.isEnabled = restored && !selected.isEmpty && (hasItem || hasMsg)
   }
 
@@ -306,11 +336,36 @@ class ShareViewController: UIViewController {
     let lock = NSLock()
     for item in (extensionContext?.inputItems as? [NSExtensionItem]) ?? [] {
       for provider in item.attachments ?? [] {
+        // The best concrete type to pull real file bytes from: a registered type that is honest
+        // file data — NOT a url/file-url wrapper (a document shared from Files conforms to
+        // public.url) and NOT plain text (which we'd rather send as a message). nil for a pure
+        // web-link / text share. This lets an arbitrary document be caught before the web-URL
+        // branch, so it becomes an m.file instead of a text file:// link.
+        let fileTypeId = provider.registeredTypeIdentifiers.first {
+          guard let t = UTType($0) else { return false }
+          return t.conforms(to: .data) && !t.conforms(to: .url)
+            && !t.conforms(to: .text) && !t.conforms(to: .image)
+        }
         if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
           group.enter()
           provider.loadItem(forTypeIdentifier: UTType.image.identifier, options: nil) { data, _ in
             defer { group.leave() }
             if let d = Self.imageBytes(data) { lock.lock(); self.imageData.append(d); lock.unlock() }
+          }
+        } else if let fileTypeId {
+          // Arbitrary document (pdf, zip, docx, …). loadFileRepresentation writes a copy into our
+          // sandbox (original filename preserved) so we can read it without a security scope.
+          group.enter()
+          provider.loadFileRepresentation(forTypeIdentifier: fileTypeId) { tmpUrl, _ in
+            defer { group.leave() }
+            guard let tmpUrl, let d = try? Data(contentsOf: tmpUrl),
+                  d.count <= Self.maxFileBytes else { return }
+            let mime = UTType(fileTypeId)?.preferredMIMEType
+              ?? UTType(filenameExtension: tmpUrl.pathExtension)?.preferredMIMEType
+              ?? "application/octet-stream"
+            lock.lock()
+            self.sharedFiles.append(SharedFile(data: d, name: tmpUrl.lastPathComponent, mime: mime))
+            lock.unlock()
           }
         } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
           group.enter()
@@ -447,6 +502,7 @@ class ShareViewController: UIViewController {
     let message = (messageField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     let link = sharedItemBody
     let images = imageData
+    let files = sharedFiles
     let rooms = Array(selected)
     sendButton.isEnabled = false
     messageField.isEnabled = false
@@ -456,9 +512,14 @@ class ShareViewController: UIViewController {
       for roomId in rooms {
         // The shared item first (images, then a shared link/text as its own message) …
         for d in images {
-          // No thumbnail: shared items are images (empty thumbBase64 = "no poster" in
-          // send_media; posters are only for video, which the share extension doesn't send).
-          _ = try? sendMedia(roomId: roomId, base64Data: d.base64EncodedString(), mime: "image/jpeg", filename: "shared.jpg", thumbBase64: "", thumbMime: "", thumbWidth: 0, thumbHeight: 0)
+          // No dimensions (0 ⇒ unknown; the receiver measures the image for aspect), no
+          // thumbnail (empty thumbBase64 = "no poster"; posters are video-only, which the
+          // share extension doesn't send), and not a reply.
+          _ = try? sendMedia(roomId: roomId, base64Data: d.base64EncodedString(), mime: "image/jpeg", filename: "shared.jpg", width: 0, height: 0, durationMs: 0, thumbBase64: "", thumbMime: "", thumbWidth: 0, thumbHeight: 0, replyTo: nil)
+        }
+        // Arbitrary files → send_media infers m.file from the real mimetype.
+        for f in files {
+          _ = try? sendMedia(roomId: roomId, base64Data: f.data.base64EncodedString(), mime: f.mime, filename: f.name, width: 0, height: 0, durationMs: 0, thumbBase64: "", thumbMime: "", thumbWidth: 0, thumbHeight: 0, replyTo: nil)
         }
         if !link.isEmpty {
           _ = try? sendMessage(roomId: roomId, body: link, replyTo: nil, emojiSize: nil, mentionsJson: nil)

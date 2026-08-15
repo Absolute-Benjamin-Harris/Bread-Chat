@@ -1,12 +1,28 @@
 import ExpoModulesCore
 import NativeMatrixCore
 import Security
+import Intents
+import UserNotifications
+import UIKit
+import ExpoNotifications
+import QuickLook
 
 // Forwards native -> RN events from the Rust sync loop to the Expo `onEvent` channel.
 final class ExpoEventSink: EventSink, @unchecked Sendable {
   private let forward: (String, String) -> Void
   init(_ forward: @escaping (String, String) -> Void) { self.forward = forward }
   func emit(name: String, dataJson: String) { forward(name, dataJson) }
+}
+
+// Data source for an in-app QuickLook preview of a single local file. QLPreviewController's
+// `dataSource` is weak, so the module retains an instance of this for the preview's lifetime.
+final class FilePreviewSource: NSObject, QLPreviewControllerDataSource {
+  private let url: URL
+  init(url: URL) { self.url = url }
+  func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+  func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
+    url as NSURL
+  }
 }
 
 // Phase 0 shell for the native matrix-rust-sdk bridge. See src/crypto/NATIVE_CRYPTO_PLAN.md.
@@ -17,7 +33,9 @@ final class ExpoEventSink: EventSink, @unchecked Sendable {
 //
 // Only `ping` is wired today; the real handlers land once the matrix-rust-sdk
 // UniFFI bindings are integrated (Phase 1).
-public class NativeMatrixModule: Module {
+// Conforms to expo-notifications' NotificationDelegate so it can service the message
+// notification's Reply / Mute long-press actions when the app is killed (see didReceive).
+public class NativeMatrixModule: Module, NotificationDelegate {
   public func definition() -> ModuleDefinition {
     Name("NativeMatrix")
 
@@ -33,6 +51,12 @@ public class NativeMatrixModule: Module {
       if let key = self.storeEncryptionKey() {
         setStoreKey(key: key)
       }
+      // Receive notification-action responses (Reply / Mute) so the killed-app path works.
+      NotificationCenterManager.shared.addDelegate(self)
+    }
+
+    OnDestroy {
+      NotificationCenterManager.shared.removeDelegate(self)
     }
 
     // Delegate to a plain method: a switch this large inside the result-builder
@@ -40,6 +64,45 @@ public class NativeMatrixModule: Module {
     AsyncFunction("call") { (method: String, paramsJson: String, promise: Promise) in
       self.handleCall(method: method, paramsJson: paramsJson, promise: promise)
     }
+
+    // Present an in-app QuickLook preview of a local file (PDF/image/doc/…). Resolves once the
+    // preview is on screen; rejects if the file is missing or its type can't be previewed. The
+    // RN side resolves + decrypts the m.file to a temp file first (resolveFile), then calls this.
+    AsyncFunction("previewDocument") { (uri: String, promise: Promise) in
+      DispatchQueue.main.async {
+        let url = uri.hasPrefix("file://")
+          ? (URL(string: uri) ?? URL(fileURLWithPath: uri))
+          : URL(fileURLWithPath: uri)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+          promise.reject("E_NOFILE", "File not found"); return
+        }
+        guard QLPreviewController.canPreview(url as NSURL) else {
+          promise.reject("E_NOPREVIEW", "This file type can’t be previewed"); return
+        }
+        guard let presenter = Self.topViewController() else {
+          promise.reject("E_NOVC", "No view controller to present from"); return
+        }
+        let source = FilePreviewSource(url: url)
+        self.previewSource = source // QLPreviewController.dataSource is weak — retain it
+        let controller = QLPreviewController()
+        controller.dataSource = source
+        presenter.present(controller, animated: true) { promise.resolve(nil) }
+      }
+    }
+  }
+
+  // Retains the current preview's data source (QLPreviewController holds it weakly).
+  private var previewSource: FilePreviewSource?
+
+  // The frontmost view controller to present the QuickLook sheet from.
+  private static func topViewController() -> UIViewController? {
+    let windows = UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+      .flatMap { $0.windows }
+    let keyWindow = windows.first { $0.isKeyWindow } ?? windows.first
+    var top = keyWindow?.rootViewController
+    while let presented = top?.presentedViewController { top = presented }
+    return top
   }
 
   // The shared App-Group crypto/state store path (same as the appGroupStorePath RPC),
@@ -48,6 +111,93 @@ public class NativeMatrixModule: Module {
     FileManager.default
       .containerURL(forSecurityApplicationGroupIdentifier: "group.chat.bread.app")?
       .appendingPathComponent("matrix-native").path
+  }
+
+  // MARK: - Notification action handler (killed-app Reply / Mute)
+
+  // Services the message-notification long-press actions (Reply text input + Mute
+  // 1h/8h/always) when the app is KILLED. When the app is alive/backgrounded the RN listener
+  // (useMessageNotifications) handles them and this defers via `hasActiveSession()`, so a tap
+  // is never processed twice. Builds a transient client against the shared App-Group store
+  // (session + store key from the shared Keychain, like the NSE) and sends the reply / sets
+  // the mute rule via the *_ext core functions on a background task.
+  public func didReceive(
+    _ response: UNNotificationResponse, completionHandler: @escaping () -> Void
+  ) -> Bool {
+    let actionId = response.actionIdentifier
+    let isReply = actionId == "reply"
+    let isMute = actionId.hasPrefix("mute:")
+    guard isReply || isMute else { return false } // not ours — let expo/RN open the room
+    if hasActiveSession() { return false }         // app alive → RN handles; avoid double
+
+    let info = response.notification.request.content.userInfo
+    // `userText` is a non-optional String; the optionality here is only from the cast.
+    let replyText =
+      (response as? UNTextInputNotificationResponse)?.userText
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard let roomId = (info["room_id"] as? String) ?? (info["roomId"] as? String),
+          !roomId.isEmpty,
+          !(isReply && replyText.isEmpty), // empty reply → fall through to opening the app
+          let group = sharedAccessGroup(),
+          let session = loadNSESession(group: group),
+          let storeKey = keychainRead(account: Self.storeKeyAccount, group: group)?
+            .base64EncodedString(),
+          let storePath = nativeStorePath()
+    else {
+      return false
+    }
+
+    // The core calls block on the network; keep the app alive for the round-trip. expo calls
+    // the completionHandler after the delegate fan-out, so we don't call it here.
+    var bgTask = UIBackgroundTaskIdentifier.invalid
+    bgTask = UIApplication.shared.beginBackgroundTask(withName: "bread.notif.action") {
+      if bgTask != .invalid { UIApplication.shared.endBackgroundTask(bgTask); bgTask = .invalid }
+    }
+    DispatchQueue.global(qos: .userInitiated).async {
+      setStoreKey(key: storeKey)
+      do {
+        if isReply {
+          _ = try sendMessageExt(
+            baseUrl: session.baseUrl, userId: session.userId, deviceId: session.deviceId,
+            accessToken: session.accessToken, storePath: storePath, roomId: roomId, body: replyText)
+        } else {
+          _ = try setRoomMutedExt(
+            baseUrl: session.baseUrl, userId: session.userId, deviceId: session.deviceId,
+            accessToken: session.accessToken, storePath: storePath, roomId: roomId, muted: true)
+          // Record the local expiry so RN lifts a timed mute on schedule + reflects it in-app.
+          try? recordPendingMute(
+            storePath: storePath, roomId: roomId, untilMs: Self.muteUntilMs(actionId))
+        }
+      } catch {
+        // Best-effort: nothing to surface from a background action.
+      }
+      if bgTask != .invalid { UIApplication.shared.endBackgroundTask(bgTask); bgTask = .invalid }
+    }
+    return true // we own this response
+  }
+
+  private struct NSESession {
+    let baseUrl: String, userId: String, deviceId: String, accessToken: String
+  }
+
+  private func loadNSESession(group: String) -> NSESession? {
+    guard let data = keychainRead(account: Self.nseSessionAccount, group: group),
+          let s = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+          let baseUrl = s["baseUrl"], let userId = s["userId"],
+          let deviceId = s["deviceId"], let accessToken = s["accessToken"] else {
+      return nil
+    }
+    return NSESession(baseUrl: baseUrl, userId: userId, deviceId: deviceId, accessToken: accessToken)
+  }
+
+  // "mute:1h" → now+1h, "mute:8h" → now+8h, anything else ("mute:always") → 0 (permanent).
+  private static func muteUntilMs(_ actionId: String) -> Int64 {
+    let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+    switch actionId {
+    case "mute:1h": return nowMs + 3_600_000
+    case "mute:8h": return nowMs + 8 * 3_600_000
+    default: return 0
+    }
   }
 
   // MARK: - At-rest hardening: shared Keychain (app ⇄ NSE)
@@ -242,6 +392,95 @@ public class NativeMatrixModule: Module {
           promise.resolve(json)
         } else {
           promise.reject("E_JSON", "failed to encode store path")
+        }
+      case "presentCommNotification":
+        // Present an app-alive local notification as an iOS communication notification, so the
+        // sender's profile pic (DM) / group image shows as the icon instead of the app icon.
+        // RN resolves the avatar to base64 and passes the already-formatted title/body/sound.
+        // Falls back to a plain notification if there's no avatar or the intent can't attach.
+        guard let data = paramsJson.data(using: .utf8),
+              let p = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+          promise.reject("E_JSON", "bad presentCommNotification params")
+          break
+        }
+        let title = p["title"] as? String ?? ""
+        let body = p["body"] as? String ?? ""
+        let roomId = p["roomId"] as? String ?? ""
+        let roomName = p["roomName"] as? String
+        let senderId = p["senderId"] as? String ?? ""
+        let senderName = p["senderName"] as? String ?? title
+        let isDm = p["isDm"] as? Bool ?? false
+        let soundName = p["sound"] as? String
+
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        // Long-press actions (Reply + mute durations). Registered by the app via
+        // setNotificationCategoryAsync; carried through `updating(from:)` below. Defaults to
+        // the shared category so the rich in-app notification gets the same actions.
+        content.categoryIdentifier = (p["category"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+          ?? "breadchat.message"
+        // `local: true` marks it as our rich in-app notification for the foreground handler
+        // (expo-notifications' delegate), matching the expo-notifications payload; roomId/
+        // roomName drive tap-to-open navigation.
+        content.userInfo = ["roomId": roomId, "roomName": roomName ?? "", "local": true]
+        if let soundName, !soundName.isEmpty {
+          content.sound = UNNotificationSound(named: UNNotificationSoundName(soundName))
+        } else {
+          content.sound = .default
+        }
+
+        var finalContent: UNNotificationContent = content
+        if let b64 = p["avatarBase64"] as? String,
+           let imgData = Data(base64Encoded: b64),
+           let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+          // Communication-notification avatars must be file-backed: INImage(imageData:) is
+          // silently ignored by the system and it falls back to the app icon. Write the avatar
+          // to Caches (persists while the notification lives) and load it by URL. Keyed by room
+          // so it's overwritten, not accumulated.
+          let safe = roomId.filter { $0.isLetter || $0.isNumber }
+          let avatarURL = cacheDir.appendingPathComponent(
+            "bread-notif-\(safe.isEmpty ? UUID().uuidString : safe).jpg"
+          )
+          try? imgData.write(to: avatarURL)
+          let image = INImage(url: avatarURL)
+          let handleValue = isDm ? (senderId.isEmpty ? roomId : senderId) : roomId
+          let person = INPerson(
+            personHandle: INPersonHandle(value: handleValue, type: .unknown),
+            nameComponents: nil, displayName: senderName.isEmpty ? (roomName ?? "") : senderName,
+            image: image, contactIdentifier: nil, customIdentifier: nil
+          )
+          let intent = INSendMessageIntent(
+            recipients: nil, outgoingMessageType: .outgoingMessageText, content: body,
+            speakableGroupName: isDm ? nil : INSpeakableString(spokenPhrase: roomName ?? ""),
+            conversationIdentifier: roomId, serviceName: nil, sender: person, attachments: nil
+          )
+          // The avatar must be set on the intent parameter, not just the INPerson, or the
+          // system ignores it: a DM's on the sender, a group's on the conversation name.
+          if isDm {
+            intent.setImage(image, forParameterNamed: \.sender)
+          } else {
+            intent.setImage(image, forParameterNamed: \.speakableGroupName)
+          }
+          let interaction = INInteraction(intent: intent, response: nil)
+          interaction.direction = .incoming
+          interaction.donate(completion: nil)
+          if let updated = try? content.updating(from: intent) {
+            finalContent = updated
+          }
+        }
+
+        let identifier = (p["eventId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+          ?? UUID().uuidString
+        let request = UNNotificationRequest(
+          identifier: identifier, content: finalContent, trigger: nil
+        )
+        UNUserNotificationCenter.current().add(request) { err in
+          if let err {
+            promise.reject("E_NOTIF", "\(err)")
+          } else {
+            promise.resolve("{\"ok\":true}")
+          }
         }
       default:
         // Every other method routes through the shared Rust dispatcher (rpc_call).

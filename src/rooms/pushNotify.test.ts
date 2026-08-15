@@ -64,6 +64,19 @@ describe('notificationFromDecryptResult', () => {
     ).toMatchObject({ title: 'Team', body: 'Sam: hi' });
   });
 
+  it('an event is titled by group/sender and bodied "<sender> invited you to <event>"', () => {
+    expect(
+      notificationFromDecryptResult({ decrypted: true, isDm: false, roomName: 'Team', senderName: 'Sam', isEvent: true, eventName: 'Movie Night', body: 'Movie Night' }),
+    ).toMatchObject({ title: 'Team', body: 'Sam invited you to Movie Night' });
+    expect(
+      notificationFromDecryptResult({ decrypted: true, isDm: true, senderName: 'Sam', isEvent: true, eventName: 'Dinner', body: 'Dinner' }),
+    ).toMatchObject({ title: 'Sam', body: 'Sam invited you to Dinner' });
+    // No name → falls back gracefully (doesn't become "New message").
+    expect(
+      notificationFromDecryptResult({ decrypted: true, isDm: true, senderName: 'Sam', isEvent: true, eventName: '', body: '' }).body,
+    ).toBe('Sam invited you to an event');
+  });
+
   it('a mention keeps its "X mentioned you" title and mentioned flag', () => {
     expect(
       notificationFromDecryptResult({ decrypted: true, isDm: false, roomName: 'Team', senderName: 'Sam', body: 'yo', mentioned: true }),

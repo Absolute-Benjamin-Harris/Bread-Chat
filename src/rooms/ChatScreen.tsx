@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -17,7 +17,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
+import { KeyboardAvoidingView, KeyboardController } from 'react-native-keyboard-controller';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   PanGestureHandler,
@@ -29,6 +29,7 @@ import {
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useFocusEffect } from '@react-navigation/native';
 import * as Clipboard from 'expo-clipboard';
+import * as ImagePicker from 'expo-image-picker';
 import * as MediaLibrary from 'expo-media-library/legacy';
 import { imageDims, renderPhotoJpeg } from './photoRender';
 import { isGifFilename } from './photoTrayState';
@@ -45,6 +46,7 @@ import {
   DEFAULT_CHAT_THEME,
   fonts,
   Icon,
+  LoadingState,
   messageStatusColor,
   radius,
   readableTextOn,
@@ -54,10 +56,25 @@ import {
   Text,
 } from '../theme';
 import { Message, Reaction, ReplyPreview } from './types';
+import { EventCard } from './EventCard';
+import { FileBubble } from './FileBubble';
+import {
+  confirmEcho,
+  failEcho,
+  isPendingId,
+  makeTextEcho,
+  PendingSendParams,
+  reconcilePending,
+  removeEcho,
+  retryingEcho,
+} from './pendingSend';
 import { isAtBottom, showScrollToBottom } from './scrollback';
 import { shouldShowJumpToUnread } from './unread';
 import { useRoom } from './useRoom';
 import { useRooms } from './useRooms';
+import { timelineState } from './loadingState';
+import { hasKnownAspect, thumbSize } from './mediaLayout';
+import { resolveAssetFile as resolveAssetUri } from './mediaAssets';
 import { useChatBackgroundImage } from './useChatBackgroundImage';
 import {
   avatarNoticeText,
@@ -68,6 +85,7 @@ import {
   nicknameNoticeText,
   quickReactionNoticeText,
   meteorNoticeText,
+  rsvpNoticeText,
   removedNoticeText,
   renameNoticeText,
   subgroupCreatedNoticeText,
@@ -122,9 +140,11 @@ import { useThumbnail } from './useMedia';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as VideoThumbnails from 'expo-video-thumbnails';
 import { Video as VideoCompressor } from 'react-native-compressor';
-import { resolveMedia, useMedia, useReactionImage } from './useMedia';
+import { resolveFileToFile, resolveMedia, resolveVideoToFile, useMedia, useReactionImage } from './useMedia';
+import * as Sharing from 'expo-sharing';
 import { saveDataUriToLibrary } from './saveMedia';
 import { Image } from 'expo-image';
+import { useVideoPlayer, VideoView } from 'expo-video';
 import { isEmojiOnly, CHARGE_HOLD_MS, CHARGE_LARGE_MS, EMOJI_STICKER_LARGE_PX } from './emoji';
 
 // The tier of the hold-to-charge quick reaction preview: 'standard' the moment the
@@ -153,32 +173,29 @@ type Props = NativeStackScreenProps<AppStackParamList, 'Chat'>;
 // 6) — so we first do a no-op render that bakes the orientation into the pixels,
 // then resize the now-upright result. Only downscales when the longest edge exceeds
 // `maxEdge`; returns the saved image (with base64 + display dimensions).
-// Resolve a picked asset to a URI our image pipeline can actually open.
-//   iOS: getAssetInfoAsync turns a ph:// asset into a real file:// (localUri).
-//   Android: getAssetInfoAsync reads the photo's EXIF *location* and throws without the
-//     ACCESS_MEDIA_LOCATION permission (which we don't want just to send media). Its
-//     asset.uri is often a content:// that ImageManipulator/FileSystem can't open directly,
-//     so copy it into the cache as a plain file:// first (like the video path does).
-async function resolveAssetUri(asset: MediaLibrary.Asset): Promise<string> {
-  // iOS: resolve ph:// → a real file:// via getAssetInfoAsync. Skip it on Android, where it
-  // ALWAYS throws (EXIF location needs ACCESS_MEDIA_LOCATION) — going straight to the copy
-  // avoids paying for that failing native call on every send.
-  if (Platform.OS !== 'android') {
-    try {
-      const info = await MediaLibrary.getAssetInfoAsync(asset);
-      if (info.localUri) return info.localUri;
-    } catch {
-      // fall through to the copy below
-    }
-  }
-  const ext = (asset.filename?.split('.').pop() || 'jpg').toLowerCase();
-  const dest = `${FileSystem.cacheDirectory}bread-pick-${Date.now()}.${ext}`;
-  await FileSystem.copyAsync({ from: asset.uri, to: dest });
-  return dest;
+// Which video (if any) is currently open in the full-screen player, published module-wide so
+// an inline-playing VideoBubble can stop its own player the instant that video is expanded —
+// otherwise the inline and full-screen players both play and you hear the audio twice.
+// A tiny pub/sub avoids threading the state through the virtualized message list.
+const expandedVideoSubs = new Set<(id: string | null) => void>();
+let currentExpandedVideoId: string | null = null;
+function setExpandedVideoId(id: string | null) {
+  currentExpandedVideoId = id;
+  expandedVideoSubs.forEach((f) => f(id));
+}
+function useExpandedVideoId(): string | null {
+  const [id, setId] = useState(currentExpandedVideoId);
+  useEffect(() => {
+    expandedVideoSubs.add(setId);
+    return () => {
+      expandedVideoSubs.delete(setId);
+    };
+  }, []);
+  return id;
 }
 
 export function ChatScreen({ navigation, route }: Props) {
-  const { bridge, setActiveRoomId } = useApp();
+  const { bridge, session, setActiveRoomId } = useApp();
   const { roomId, roomName } = route.params;
   const onBack = () => navigation.goBack();
 
@@ -228,6 +245,7 @@ export function ChatScreen({ navigation, route }: Props) {
     setAtBottom,
     firstUnreadId,
     unreadCount,
+    loaded,
   } = useRoom(bridge, roomId);
   // Media send routes to the native session in native-timeline mode.
   const sendBridge = bridge;
@@ -291,6 +309,7 @@ export function ChatScreen({ navigation, route }: Props) {
   // DM vs group by the room's is_direct flag (not member count), so a group that shrank
   // to two people stays a group. A DM shows the one counterpart's photo in the header.
   const others = members.filter((m) => !m.isSelf);
+  const memberIds = useMemo(() => members.map((m) => m.userId), [members]);
   const isDm = room ? isDmRoom(room) : others.length === 1;
   const dmCounterpart = isDm ? (others[0] ?? null) : null;
 
@@ -319,15 +338,63 @@ export function ChatScreen({ navigation, route }: Props) {
     avatarUrl: avatarFor(id),
   }));
 
-  // A failed message blocks the room's send queue until it's resent or discarded.
-  // Offer both. Rejections are swallowed so a failed action can't crash the app.
+  // A failed message can be resent or discarded. An optimistic text echo (still a local
+  // "pending:" id — it never reached the server) retries/discards on the RN side; anything
+  // else falls back to the native resend/cancel. Rejections are swallowed so a failed
+  // action can't crash the app.
   const handleFailedPress = (eventId: string) => {
+    if (isPendingId(eventId)) {
+      Alert.alert('Message not sent', 'Send it again or discard it.', [
+        { text: 'Retry', onPress: () => void runTextSend(eventId) },
+        {
+          text: 'Discard',
+          style: 'destructive',
+          onPress: () => {
+            pendingParams.current.delete(eventId);
+            setPending((cur) => removeEcho(cur, eventId));
+          },
+        },
+        { text: 'Cancel', style: 'cancel' },
+      ]);
+      return;
+    }
     Alert.alert('Message not sent', 'It is holding up newer messages in this chat.', [
       { text: 'Retry', onPress: () => void resend(eventId).catch(() => {}) },
       { text: 'Discard', style: 'destructive', onPress: () => void cancel(eventId).catch(() => {}) },
       { text: 'Cancel', style: 'cancel' },
     ]);
   };
+
+  // Fire (or retry) the native send for an optimistic text echo. Marks it 'sending', and on
+  // resolve tags it with the real event id so it's de-duplicated once the confirmed event
+  // syncs in; on failure flips it to 'failed' for retry/discard.
+  const runTextSend = useCallback(
+    async (echoId: string) => {
+      const p = pendingParams.current.get(echoId);
+      if (!p) return;
+      setPending((cur) => retryingEcho(cur, echoId));
+      try {
+        const res = await send(p.body, p.replyToEventId, p.emojiSize, p.mentions);
+        pendingParams.current.delete(echoId);
+        // Tag with the real id so the echo de-dupes once the confirmed event syncs in. If
+        // (defensively) no id came back, just drop the echo and let sync surface the message
+        // — better a brief flash than a permanent duplicate.
+        setPending((cur) =>
+          res?.eventId ? confirmEcho(cur, echoId, res.eventId) : removeEcho(cur, echoId),
+        );
+      } catch {
+        setPending((cur) => failEcho(cur, echoId));
+      }
+    },
+    [send],
+  );
+
+  // Once a confirmed echo's real event syncs into the timeline, drop the echo from state so
+  // the pending list doesn't grow unbounded. (`reconcilePending` returns the same array
+  // reference when nothing changed, so this is a no-op render most of the time.)
+  useEffect(() => {
+    setPending((cur) => reconcilePending(cur, messages));
+  }, [messages]);
   // Long-press a message → an iMessage-style menu: blur the timeline, lift the
   // bubble, and offer reactions + actions. We keep the pressed message and its
   // measured on-screen frame so the overlay can float the bubble back in place.
@@ -351,7 +418,36 @@ export function ChatScreen({ navigation, route }: Props) {
   // Image reaction (a circular photo cutout): after the camera captures, this holds
   // the pending shot while the confirm sheet reviews it.
   const [reactionPhoto, setReactionPhoto] = useState<{ eventId: string; uri: string } | null>(null);
-  const openReactionCamera = () => {
+  // Open the in-app camera to shoot a reaction photo for `eventId`.
+  const openReactionCamera = (eventId: string) => setCamera({ mode: 'reaction', eventId });
+  // Pick a reaction photo from the library. The OS square-crop UI matches the circular
+  // cutout; the shot lands in the same confirm sheet + send path as a captured one.
+  const pickReactionFromLibrary = (eventId: string) => {
+    void (async () => {
+      try {
+        const res = await ImagePicker.launchImageLibraryAsync({
+          mediaTypes: 'images',
+          allowsEditing: true,
+          aspect: [1, 1],
+          quality: 1,
+        });
+        if (res.canceled || !res.assets?.[0]) return;
+        setReactionPhoto({ eventId, uri: res.assets[0].uri });
+      } catch (e) {
+        Alert.alert('Could not pick photo', String(e));
+      }
+    })();
+  };
+  // Ask whether to take a new photo or upload one, then run the chosen source.
+  const promptReactionPhoto = (eventId: string) => {
+    Alert.alert('React with a photo', undefined, [
+      { text: 'Take Photo', onPress: () => openReactionCamera(eventId) },
+      { text: 'Choose from Library', onPress: () => pickReactionFromLibrary(eventId) },
+      { text: 'Cancel', style: 'cancel' },
+    ]);
+  };
+  // The camera button in the reaction bar: capture the target, tidy the keyboard, prompt.
+  const onReactWithPhoto = () => {
     const eventId = active?.message.eventId;
     closeActions();
     // Blur (not just Keyboard.dismiss): the composer input keeps focus otherwise, so
@@ -359,13 +455,13 @@ export function ChatScreen({ navigation, route }: Props) {
     // confirm sheet. Removing focus leaves nothing for it to restore.
     composerInputRef.current?.blur();
     Keyboard.dismiss();
-    if (eventId) setCamera({ mode: 'reaction', eventId });
+    if (eventId) promptReactionPhoto(eventId);
   };
-  // Re-open the camera for the same target (the confirm sheet's "Retake").
+  // Re-choose a source for the same target (the confirm sheet's "Retake").
   const retakeReactionPhoto = () => {
     const eventId = reactionPhoto?.eventId;
     setReactionPhoto(null);
-    if (eventId) setCamera({ mode: 'reaction', eventId });
+    if (eventId) promptReactionPhoto(eventId);
   };
   const cancelReactionPhoto = () => setReactionPhoto(null);
   // A shot came back from the camera: the composer sends it straight away; a reaction
@@ -490,6 +586,8 @@ export function ChatScreen({ navigation, route }: Props) {
   const [sending, setSending] = useState(false);
   // Optimistic image echoes: local previews shown while an image uploads (see sendPhotoFromUri).
   const [pending, setPending] = useState<Message[]>([]);
+  // Send params per optimistic text echo, so a failed one can be retried verbatim.
+  const pendingParams = useRef<Map<string, PendingSendParams>>(new Map());
 
   // The message I'm composing a reply to, if any: drives the composer indicator
   // and gets stamped onto the next send. Set by swipe or the long-press menu.
@@ -737,6 +835,9 @@ export function ChatScreen({ navigation, route }: Props) {
     filename: string;
     batchId?: string;
   }) => {
+    // Thread onto the message being replied to (if any), matching text sends; clear the
+    // reply indicator only once the send succeeds so a failure leaves it for a retry.
+    const replyTarget = replyingTo;
     const out = await renderPhotoJpeg(uri, MAX_PHOTO_EDGE);
     await sendBridge.call(
       'sendImage',
@@ -748,9 +849,11 @@ export function ChatScreen({ navigation, route }: Props) {
         height: out.height,
         filename,
         batchId,
+        replyToEventId: replyTarget?.eventId,
       },
       60000,
     );
+    if (replyTarget) setReplyingTo(null);
   };
 
   // Send a GIF byte-for-byte as `image/gif`. Running it through renderPhotoJpeg (like a
@@ -769,12 +872,23 @@ export function ChatScreen({ navigation, route }: Props) {
     filename: string;
     batchId?: string;
   }) => {
+    const replyTarget = replyingTo;
     const base64 = await FileSystem.readAsStringAsync(uri, { encoding: 'base64' });
     await sendBridge.call(
       'sendImage',
-      { roomId, base64, mimetype: 'image/gif', width, height, filename, batchId },
+      {
+        roomId,
+        base64,
+        mimetype: 'image/gif',
+        width,
+        height,
+        filename,
+        batchId,
+        replyToEventId: replyTarget?.eventId,
+      },
       60000,
     );
+    if (replyTarget) setReplyingTo(null);
   };
 
   // Downscale + JPEG-compress one picked (library) photo, then send it as an m.image.
@@ -874,6 +988,8 @@ export function ChatScreen({ navigation, route }: Props) {
     height?: number;
     filename: string;
   }) => {
+    // Thread onto the replied-to message (if any); cleared once the send succeeds.
+    const replyTarget = replyingTo;
     let compressed: string | null = null;
     try {
       setSendingVideo(true);
@@ -923,9 +1039,11 @@ export function ChatScreen({ navigation, route }: Props) {
           thumbMimetype: 'image/jpeg',
           thumbWidth: poster.width,
           thumbHeight: poster.height,
+          replyToEventId: replyTarget?.eventId,
         },
         120000,
       );
+      if (replyTarget) setReplyingTo(null);
       FileSystem.deleteAsync(poster.uri, { idempotent: true }).catch(() => {});
     } catch (e) {
       const msg = String(e);
@@ -1030,9 +1148,13 @@ export function ChatScreen({ navigation, route }: Props) {
   // its newest "anchor"; the earlier ones are folded away).
   const albums = photoGroups(messages);
 
-  // Newest first for an inverted list. Optimistic image echoes sit at the live edge (bottom),
-  // newest first, ahead of the real messages until their send resolves.
-  const data = [...[...pending].reverse(), ...[...messages].reverse()];
+  // Drop any optimistic echo whose confirmed event has now synced into the timeline, so a
+  // just-sent message never renders twice (echo + real) for a frame.
+  const visiblePending = reconcilePending(pending, messages);
+
+  // Newest first for an inverted list. Optimistic echoes (image + text) sit at the live edge
+  // (bottom), newest first, ahead of the real messages until their send resolves + syncs in.
+  const data = [...[...visiblePending].reverse(), ...[...messages].reverse()];
 
   // Which messages should animate in: those appended at the tail since the last
   // render (walk back from newest until a known id), mine or theirs, while we're
@@ -1110,18 +1232,32 @@ export function ChatScreen({ navigation, route }: Props) {
     const replyId = replyingTo?.eventId;
     // Intentional @-mentions parsed from the final text (so deleting a mention drops it).
     const mentions = extractMentions(body, mentionCandidates);
+    // Preview of the replied-to message so the pending bubble shows the quote up front.
+    const replyPreview: ReplyPreview | undefined = replyingTo
+      ? {
+          eventId: replyingTo.eventId,
+          sender: replyingTo.sender,
+          body: replyingTo.body,
+          mine: replyingTo.mine,
+          ...(replyingTo.image ? { image: true } : {}),
+          ...(replyingTo.video ? { video: true } : {}),
+          ...(replyingTo.audio ? { audio: true } : {}),
+        }
+      : undefined;
+    // Free the composer immediately and show the message optimistically with a pending
+    // indicator; the native send runs in the background (fire-and-forget). On a slow link
+    // the bubble appears instantly instead of lagging until the round-trip completes.
     setText('');
     stopTyping(); // I've sent — clear my typing state immediately
     setReplyingTo(null);
-    setSending(true);
-    try {
-      await send(body, replyId, undefined, hasMentions(mentions) ? mentions : undefined);
-    } catch {
-      setText(body); // restore on failure
-      if (replyingTo) setReplyingTo(replyingTo);
-    } finally {
-      setSending(false);
-    }
+    const echo = makeTextEcho({ sender: session.userId, body, replyTo: replyPreview });
+    pendingParams.current.set(echo.eventId, {
+      body,
+      replyToEventId: replyId,
+      mentions: hasMentions(mentions) ? mentions : undefined,
+    });
+    setPending((cur) => [...cur, echo]);
+    void runTextSend(echo.eventId);
   };
 
   // Bread quick reaction: fire-and-forget the default emoji as its own message.
@@ -1266,6 +1402,10 @@ export function ChatScreen({ navigation, route }: Props) {
           style={styles.flex}
           data={data}
           inverted
+          // Dismiss the auto-opened keyboard as soon as the user starts scrolling. Routed
+          // through keyboard-controller (not the native keyboardDismissMode) so the composer
+          // animates down in sync with the keyboard — the native mode desyncs the KAV and lags.
+          onScrollBeginDrag={() => KeyboardController.dismiss()}
           keyExtractor={(m) => m.eventId}
           contentContainerStyle={styles.listContent}
           renderItem={({ item, index }) => {
@@ -1304,7 +1444,10 @@ export function ChatScreen({ navigation, route }: Props) {
                     lastInRun={groups[item.eventId]?.lastInRun ?? true}
                     imageGroup={albumIds}
                     onImagePress={openImageViewer}
-                    onVideoPress={setVideoViewer}
+                    onVideoPress={(id) => {
+                      setExpandedVideoId(id); // pause the inline player so audio doesn't double
+                      setVideoViewer(id);
+                    }}
                     onFailedPress={handleFailedPress}
                     onReactionPress={(sticker) =>
                       sticker.image
@@ -1325,6 +1468,11 @@ export function ChatScreen({ navigation, route }: Props) {
                     highlighted={highlightId === item.eventId}
                     entering={enteringRef.current.has(item.eventId)}
                     receiptMoved={receiptMovedRef.current}
+                    memberIds={memberIds}
+                    me={session.userId}
+                    onRsvp={(eventId, keys) =>
+                      keys.forEach((k) => void toggleReaction(eventId, k).catch(() => {}))
+                    }
                   />
                 )}
                 {/* Time header marking the message that starts a new conversation.
@@ -1364,13 +1512,17 @@ export function ChatScreen({ navigation, route }: Props) {
             }, 120);
           }}
           ListEmptyComponent={
-            <Text
-              variant="body"
-              color={colors.text.tertiary}
-              style={[styles.empty, Platform.OS === 'ios' && styles.emptyFlip]}
-            >
-              No messages yet — say hi!
-            </Text>
+            timelineState({ itemCount: data.length, loaded }) === 'loading' ? (
+              <LoadingState label="Loading messages…" flip={Platform.OS === 'ios'} />
+            ) : (
+              <Text
+                variant="body"
+                color={colors.text.tertiary}
+                style={[styles.empty, Platform.OS === 'ios' && styles.emptyFlip]}
+              >
+                No messages yet — say hi!
+              </Text>
+            )
           }
           // In an inverted list the footer sits at the visual top (oldest end).
           ListFooterComponent={
@@ -1431,6 +1583,7 @@ export function ChatScreen({ navigation, route }: Props) {
           disabled={camera !== null || reactionPhoto !== null}
           mentionCandidates={mentionCandidates}
           bridge={bridge}
+          roomId={roomId}
         />
         {keyboardShown && kbHeight > 0 && (
           <View
@@ -1477,7 +1630,14 @@ export function ChatScreen({ navigation, route }: Props) {
       )}
 
       {videoViewer && (
-        <VideoPlayer roomId={roomId} eventId={videoViewer} onClose={() => setVideoViewer(null)} />
+        <VideoPlayer
+          roomId={roomId}
+          eventId={videoViewer}
+          onClose={() => {
+            setVideoViewer(null);
+            setExpandedVideoId(null);
+          }}
+        />
       )}
 
       {sendingVideo && (
@@ -1510,7 +1670,7 @@ export function ChatScreen({ navigation, route }: Props) {
           accent={accent}
           quickReactions={quickReacts}
           onReact={reactActive}
-          onReactImage={openReactionCamera}
+          onReactImage={onReactWithPhoto}
           onMore={openPicker}
           onEdit={openReactionsEditor}
           onCopy={copyActive}
@@ -1565,6 +1725,8 @@ export function ChatScreen({ navigation, route }: Props) {
             <ReactionsSheet
               message={live}
               nameFor={nameFor}
+              avatarFor={(userId) => members.find((mm) => mm.userId === userId)?.avatarUrl ?? null}
+              bridge={bridge}
               accent={accent}
               onClose={() => setReactionsFor(null)}
             />
@@ -1878,6 +2040,8 @@ function SystemNotice({ message }: { message: Message }) {
         ? quickReactionNoticeText(message.mine, message.sender, message.body)
         : message.system === 'meteor'
         ? meteorNoticeText(message.mine, message.sender)
+        : message.system === 'rsvp'
+        ? rsvpNoticeText(message.mine, message.sender, message.rsvp ?? 'going', message.body)
         : message.system === 'subgroup-created'
         ? subgroupCreatedNoticeText(message.mine, message.sender, message.body)
         : message.system === 'subgroup-joined'
@@ -2107,8 +2271,60 @@ function SwipeToReply({
 
 // The quoted preview above a reply bubble: a small "X replied to Y" status line
 // then a tappable card (accent bar + sender + snippet) that jumps to the original.
+// A small thumbnail of the replied-to media, resolved by its event id. Photos + GIFs
+// (both m.image) use the image path; videos show their poster with a play chip. Renders
+// nothing for text/audio replies. Shared by the inline quote and the composer reply bar.
+function ReplyThumb({
+  roomId,
+  eventId,
+  image,
+  video,
+  maxEdge = 140,
+}: {
+  roomId: string;
+  eventId: string;
+  image?: boolean;
+  video?: boolean;
+  maxEdge?: number;
+}) {
+  // Each hook no-ops on a null id, so only the applicable media is fetched; results are
+  // cached module-wide, shared with the message's own bubble if it's on screen.
+  const imageUri = useMedia(roomId, image ? eventId : null);
+  const posterUri = useThumbnail(roomId, video ? eventId : null);
+  // Natural dims (measured on load) so the preview keeps the media's aspect within the box,
+  // rather than cropping to a square.
+  const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
+  if (!image && !video) return null;
+  const uri = image ? imageUri : posterUri;
+  const { width: w, height: h } = dims
+    ? thumbSize(dims.w, dims.h, maxEdge, maxEdge)
+    : { width: maxEdge, height: maxEdge };
+  return (
+    // Dimmed + framed so it reads as a quoted reply, not a fresh media bubble.
+    <View style={[styles.replyThumb, { width: w, height: h }]}>
+      {uri ? (
+        <Image
+          source={{ uri }}
+          style={{ width: w, height: h, opacity: 0.6 }}
+          contentFit="cover"
+          onLoad={(e: { source?: { width?: number; height?: number } }) => {
+            const s = e?.source;
+            if (s?.width && s?.height) setDims({ w: s.width!, h: s.height! });
+          }}
+        />
+      ) : null}
+      {video ? (
+        <View style={styles.replyThumbPlay}>
+          <Icon name="play" size={18} color={colors.text.primary} filled />
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 function ReplyContext({
   reply,
+  roomId,
   replierMine,
   replierName,
   targetName,
@@ -2117,6 +2333,7 @@ function ReplyContext({
   onPress,
 }: {
   reply: ReplyPreview;
+  roomId: string;
   replierMine: boolean;
   replierName: string;
   targetName: string;
@@ -2136,20 +2353,38 @@ function ReplyContext({
           {status}
         </Text>
       </View>
-      <TouchableOpacity
-        onPress={onPress}
-        activeOpacity={0.7}
-        style={[styles.replyQuote, mine ? styles.replyQuoteMine : styles.replyQuoteTheirs]}
-        accessibilityRole="button"
-        accessibilityLabel="Go to replied message"
-      >
-        <Text variant="meta" color={accent} numberOfLines={1} style={styles.replyQuoteName}>
-          {reply.mine ? 'You' : targetName}
-        </Text>
-        <Text variant="meta" color={colors.text.secondary} numberOfLines={1}>
-          {replyPreviewBody(reply)}
-        </Text>
-      </TouchableOpacity>
+      {reply.image || reply.video ? (
+        // Media reply: the thumbnail alone is the preview (the status row above already
+        // says who) — no "Photo"/"Video" label.
+        <TouchableOpacity
+          onPress={onPress}
+          activeOpacity={0.7}
+          accessibilityRole="button"
+          accessibilityLabel="Go to replied message"
+        >
+          <ReplyThumb
+            roomId={roomId}
+            eventId={reply.eventId}
+            image={reply.image}
+            video={reply.video}
+          />
+        </TouchableOpacity>
+      ) : (
+        <TouchableOpacity
+          onPress={onPress}
+          activeOpacity={0.7}
+          style={[styles.replyQuote, mine ? styles.replyQuoteMine : styles.replyQuoteTheirs]}
+          accessibilityRole="button"
+          accessibilityLabel="Go to replied message"
+        >
+          <Text variant="meta" color={accent} numberOfLines={1} style={styles.replyQuoteName}>
+            {reply.mine ? 'You' : targetName}
+          </Text>
+          <Text variant="meta" color={colors.text.secondary} numberOfLines={1}>
+            {replyPreviewBody(reply)}
+          </Text>
+        </TouchableOpacity>
+      )}
     </View>
   );
 }
@@ -2213,6 +2448,9 @@ export function Bubble({
   entering = false,
   receiptMoved,
   mentionLabels = [],
+  memberIds = [],
+  me = '',
+  onRsvp,
 }: {
   message: Message;
   roomId: string;
@@ -2258,6 +2496,11 @@ export function Bubble({
   // `${eventId}:${userId}` keys whose read-receipt just advanced to this message —
   // those avatars slide down into place. Computed once per move by the list.
   receiptMoved?: Set<string>;
+  // For an event bubble: the room's members (to work out who hasn't RSVP'd), my id, and a
+  // handler that toggles the given RSVP reaction keys on the event.
+  memberIds?: string[];
+  me?: string;
+  onRsvp?: (eventId: string, keys: string[]) => void;
 }) {
   const sender = nameFor(message.sender ?? '');
   const theirs = !message.mine;
@@ -2357,10 +2600,49 @@ export function Bubble({
       onVideoPress(eventId);
     }, DOUBLE_TAP_MS);
   };
+  // Files tap the same way — single tap resolves + opens the OS view/download sheet, double
+  // tap reacts. Handled here (not inside FileBubble) because the outer bubble TouchableOpacity
+  // would otherwise swallow an inner Pressable's tap.
+  const [fileBusy, setFileBusy] = useState(false);
+  const openFile = async () => {
+    const f = message.file;
+    if (!f || !bridge || fileBusy) return;
+    setFileBusy(true);
+    try {
+      const uri = await resolveFileToFile(bridge, roomId, message.eventId, f.name);
+      if (Platform.OS === 'ios') {
+        // In-app QuickLook popup (view the PDF/doc immediately, with its own share/save button).
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const { previewDocument } = require('../../modules/native-matrix');
+        await previewDocument(uri);
+      } else if (await Sharing.isAvailableAsync()) {
+        // Android has no QuickLook — hand off to the system viewer/chooser.
+        await Sharing.shareAsync(uri, { mimeType: f.mimetype, dialogTitle: f.name || 'File' });
+      } else {
+        Alert.alert('Can’t open file', 'No viewer is available on this device.');
+      }
+    } catch (e) {
+      Alert.alert('Could not open file', String((e as Error)?.message ?? e));
+    } finally {
+      setFileBusy(false);
+    }
+  };
+  const tapFile = () => {
+    if (tapTimer.current != null) {
+      clearTimeout(tapTimer.current);
+      tapTimer.current = null;
+      onDoubleTap();
+      return;
+    }
+    tapTimer.current = setTimeout(() => {
+      tapTimer.current = null;
+      void openFile();
+    }, DOUBLE_TAP_MS);
+  };
   // Reserve room only on the edges a sticker actually overhangs, so a message with
   // e.g. only a side reaction doesn't get pointless top/bottom spacing.
   const edges = message.reactions?.length
-    ? reactionEdges(message.eventId, message.reactions)
+    ? reactionEdges(message.eventId, message.reactions, message.mine)
     : null;
   // A newly-arrived message fades and rises into place on mount; everything else
   // starts settled (value 1), so scrolling and history never animate.
@@ -2372,12 +2654,53 @@ export function Bubble({
     // Mount-only: `entering` is captured once, when the cell first renders.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // A gentle "breathing" pulse while my message is still sending (an optimistic echo),
+  // so it reads as pending/in-flight; it settles to solid once the send is confirmed.
+  const pending = message.mine && message.status === 'sending';
+  const pendingAnim = useRef(new Animated.Value(1)).current;
+  useEffect(() => {
+    if (!pending) {
+      pendingAnim.setValue(1);
+      return;
+    }
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(pendingAnim, { toValue: 0.55, duration: 700, useNativeDriver: true }),
+        Animated.timing(pendingAnim, { toValue: 1, duration: 700, useNativeDriver: true }),
+      ]),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [pending, pendingAnim]);
+
+  // A chat-event announcement renders as its own full-width card (details + RSVP), not the
+  // normal message bubble — its reactions are RSVPs, shown as the response summary below.
+  if (message.event) {
+    return (
+      <EventCard
+        eventId={message.eventId}
+        name={message.event.name}
+        startsAt={message.event.startsAt}
+        reactions={message.reactions}
+        memberIds={memberIds}
+        me={me}
+        nameFor={nameFor}
+        avatarFor={avatarFor}
+        bridge={bridge}
+        accent={accent}
+        onRsvp={onRsvp}
+      />
+    );
+  }
+
   return (
     <Animated.View
       style={[
         styles.bubbleWrap,
         {
-          opacity: enterAnim,
+          // While pending, the pulse owns the opacity; otherwise the mount-in fade does.
+          opacity: pending ? pendingAnim : enterAnim,
           transform: [{ translateY: enterAnim.interpolate({ inputRange: [0, 1], outputRange: [8, 0] }) }],
         },
       ]}
@@ -2437,6 +2760,7 @@ export function Bubble({
             {message.replyTo && (
               <ReplyContext
                 reply={message.replyTo}
+                roomId={roomId}
                 replierMine={message.mine}
                 replierName={sender}
                 targetName={nameFor(message.replyTo.sender)}
@@ -2454,9 +2778,11 @@ export function Bubble({
                   ? () => tapImage(message.eventId)
                   : message.video
                     ? () => tapVideo(message.eventId)
-                    : linkOnly
-                      ? () => Linking.openURL(previewUrl!).catch(() => {})
-                      : handlePress
+                    : message.file
+                      ? tapFile
+                      : linkOnly
+                        ? () => Linking.openURL(previewUrl!).catch(() => {})
+                        : handlePress
               }
               onLongPress={() => onLongPress(measure)}
               delayLongPress={300}
@@ -2490,6 +2816,14 @@ export function Bubble({
                   tint={message.mine ? mineFill : accent}
                   mine={message.mine}
                 />
+              ) : message.file ? (
+                <FileBubble
+                  file={message.file}
+                  tint={mineFill}
+                  mine={message.mine}
+                  busy={fileBusy}
+                  fallbackName={message.body}
+                />
               ) : emojiOnly ? (
                 <Text
                   style={[
@@ -2522,6 +2856,7 @@ export function Bubble({
                 reactions={message.reactions}
                 eventId={message.eventId}
                 roomId={roomId}
+                mine={message.mine}
                 onPress={onReactionPress}
               />
             )}
@@ -2636,17 +2971,29 @@ function ImageBubble({
   // Optimistic echo: show the local file directly; otherwise resolve the mxc by eventId.
   const resolved = useMedia(roomId, pendingUri ? null : eventId);
   const uri = pendingUri ?? resolved;
-  const ratio = image.width && image.height ? image.width / image.height : 1;
-  let w = THUMB_MAX_W;
-  let h = Math.round(THUMB_MAX_W / ratio);
-  if (h > THUMB_MAX_H) {
-    h = THUMB_MAX_H;
-    w = Math.round(THUMB_MAX_H * ratio);
-  }
+  // Prefer the message metadata dims, but fall back to the natural dimensions measured
+  // from the decoded image — many m.image events arrive with info.w/h absent, which would
+  // otherwise size the bubble to a 1:1 square and crop the picture.
+  const [measured, setMeasured] = useState<{ width: number; height: number } | null>(null);
+  const width = image.width || measured?.width || 0;
+  const height = image.height || measured?.height || 0;
+  const { width: w, height: h } = thumbSize(width, height, THUMB_MAX_W, THUMB_MAX_H);
+  const known = hasKnownAspect(width, height);
   return (
     <View style={[styles.imageBubble, { width: w, height: h }]}>
       {uri ? (
-        <Image source={{ uri }} style={{ width: w, height: h }} contentFit="cover" />
+        <Image
+          source={{ uri }}
+          style={{ width: w, height: h }}
+          // Until we know the aspect, show the whole image (contain) rather than crop it.
+          contentFit={known ? 'cover' : 'contain'}
+          onLoad={(e: { source?: { width?: number; height?: number } }) => {
+            const s = e?.source;
+            if (s?.width && s?.height) {
+              setMeasured((prev) => prev ?? { width: s.width!, height: s.height! });
+            }
+          }}
+        />
       ) : (
         <ActivityIndicator color={colors.text.tertiary} />
       )}
@@ -2691,26 +3038,109 @@ function VideoBubble({
   eventId: string;
   video: NonNullable<Message['video']>;
 }) {
+  const { bridge } = useApp();
   const uri = useThumbnail(roomId, video.hasThumbnail ? eventId : null);
-  const ratio = video.width && video.height ? video.width / video.height : 16 / 9;
-  let w = THUMB_MAX_W;
-  let h = Math.round(THUMB_MAX_W / ratio);
-  if (h > THUMB_MAX_H) {
-    h = THUMB_MAX_H;
-    w = Math.round(THUMB_MAX_H * ratio);
+  // Same as ImageBubble: prefer metadata dims, else the poster's measured natural size,
+  // else a 16:9 default — never a forced square.
+  const [measured, setMeasured] = useState<{ width: number; height: number } | null>(null);
+  // Inline playback: the play badge resolves the clip to a local file and swaps the poster
+  // for a player, so it plays in the bubble and the chat stays scrollable. Tapping the
+  // poster elsewhere still opens the full-screen player (driven by the row's own onPress).
+  const [inlineUri, setInlineUri] = useState<string | null>(null);
+  const [preparing, setPreparing] = useState(false);
+  const width = video.width || measured?.width || 0;
+  const height = video.height || measured?.height || 0;
+  const { width: w, height: h } = hasKnownAspect(width, height)
+    ? thumbSize(width, height, THUMB_MAX_W, THUMB_MAX_H)
+    : thumbSize(16, 9, THUMB_MAX_W, THUMB_MAX_H);
+
+  // Stop inline playback when this video is opened full-screen, so the two players don't
+  // both play audio. Reverts to the poster; the full-screen player takes over.
+  const expandedVideoId = useExpandedVideoId();
+  useEffect(() => {
+    if (expandedVideoId === eventId) setInlineUri(null);
+  }, [expandedVideoId, eventId]);
+
+  const playInline = () => {
+    if (inlineUri || preparing) return;
+    setPreparing(true);
+    resolveVideoToFile(bridge, roomId, eventId)
+      .then((u) => setInlineUri(u))
+      .catch(() => {})
+      .finally(() => setPreparing(false));
+  };
+
+  if (inlineUri) {
+    return (
+      <View style={[styles.imageBubble, { width: w, height: h }]}>
+        <InlineVideo uri={inlineUri} width={w} height={h} />
+      </View>
+    );
   }
+
   return (
     <View style={[styles.imageBubble, { width: w, height: h }]}>
-      {uri && <Image source={{ uri }} style={{ width: w, height: h }} contentFit="cover" />}
-      <View style={styles.videoPlayBadge}>
-        <Icon name="play" size={22} color={colors.text.primary} filled />
-      </View>
+      {uri && (
+        <Image
+          source={{ uri }}
+          style={{ width: w, height: h }}
+          contentFit="cover"
+          onLoad={(e: { source?: { width?: number; height?: number } }) => {
+            const s = e?.source;
+            if (s?.width && s?.height) {
+              setMeasured((prev) => prev ?? { width: s.width!, height: s.height! });
+            }
+          }}
+        />
+      )}
+      <Pressable
+        style={styles.videoPlayBadge}
+        onPress={playInline}
+        hitSlop={10}
+        accessibilityRole="button"
+        accessibilityLabel="Play video"
+      >
+        {preparing ? (
+          <ActivityIndicator color={colors.text.primary} />
+        ) : (
+          <Icon name="play" size={22} color={colors.text.primary} filled />
+        )}
+      </Pressable>
       <View style={styles.videoDuration}>
         <Text style={styles.videoDurationText} color={colors.text.primary}>
           {formatDuration(video.durationMs)}
         </Text>
       </View>
     </View>
+  );
+}
+
+// The in-bubble player shown once the play badge resolves the clip. Autoplays; released
+// automatically when the bubble scrolls out of the list. Instead of native controls (whose
+// speaker opens a fiddly volume slider) it has a single mute/unmute toggle.
+function InlineVideo({ uri, width, height }: { uri: string; width: number; height: number }) {
+  const player = useVideoPlayer(uri, (p) => {
+    p.play();
+  });
+  const [muted, setMuted] = useState(false);
+  const toggleMute = () => {
+    const next = !muted;
+    player.muted = next;
+    setMuted(next);
+  };
+  return (
+    <>
+      <VideoView style={{ width, height }} player={player} nativeControls={false} contentFit="contain" />
+      <Pressable
+        style={styles.videoMuteBtn}
+        onPress={toggleMute}
+        hitSlop={8}
+        accessibilityRole="button"
+        accessibilityLabel={muted ? 'Unmute video' : 'Mute video'}
+      >
+        <Icon name={muted ? 'volume-x' : 'volume-2'} size={15} color={colors.text.primary} />
+      </Pressable>
+    </>
   );
 }
 
@@ -2813,15 +3243,18 @@ function ReactionStickers({
   reactions,
   eventId,
   roomId,
+  mine,
   onPress,
 }: {
   reactions: Reaction[];
   eventId: string;
   roomId: string;
+  // Drives which edges stickers cling to so they stay off the phone-edge side.
+  mine: boolean;
   onPress: (sticker: { key: string; image: boolean; mine: boolean }) => void;
 }) {
   const stickers = stickersFromReactions(reactions);
-  const places = placeReactions(eventId, stickers.length);
+  const places = placeReactions(eventId, stickers.length, mine);
   return (
     <View style={StyleSheet.absoluteFill} pointerEvents="box-none">
       {stickers.map((s, i) => (
@@ -3129,6 +3562,7 @@ function Composer({
   disabled = false,
   mentionCandidates,
   bridge,
+  roomId,
 }: {
   value: string;
   onChangeText: (t: string) => void;
@@ -3160,6 +3594,8 @@ function Composer({
   // @-mention autocomplete: the mentionable people/sub-groups/@Everyone (empty in a DM).
   mentionCandidates: MentionCandidate[];
   bridge: MatrixBridge;
+  // The current room, so the reply-bar thumbnail can resolve the replied-to media.
+  roomId: string;
 }) {
   const [focused, setFocused] = useState(false);
   const [revealed, setRevealed] = useState(false);
@@ -3294,16 +3730,26 @@ function Composer({
             </Text>
             {/* The quoted snippet as a soft incoming-style bubble (matches the
                 message bubbles) rather than a bordered card — friendlier, less techy. */}
-            <View style={styles.replyPreviewBubble}>
-              <Text variant="meta" color={colors.text.secondary} numberOfLines={2}>
-                {replyPreviewBody({
-                  body: replyingTo.body,
-                  image: !!replyingTo.image,
-                  video: !!replyingTo.video,
-                  audio: !!replyingTo.audio,
-                })}
-              </Text>
-            </View>
+            {replyingTo.image || replyingTo.video ? (
+              // Media reply: just the thumbnail (the "Replying to X" caption above is the label).
+              <ReplyThumb
+                roomId={roomId}
+                eventId={replyingTo.eventId}
+                image={!!replyingTo.image}
+                video={!!replyingTo.video}
+              />
+            ) : (
+              <View style={styles.replyPreviewBubble}>
+                <Text variant="meta" color={colors.text.secondary} numberOfLines={2}>
+                  {replyPreviewBody({
+                    body: replyingTo.body,
+                    image: !!replyingTo.image,
+                    video: !!replyingTo.video,
+                    audio: !!replyingTo.audio,
+                  })}
+                </Text>
+              </View>
+            )}
           </View>
           <TouchableOpacity
             onPress={onCancelReply}
@@ -3626,6 +4072,25 @@ const styles = StyleSheet.create({
   replyQuoteMine: { borderBottomRightRadius: 4 },
   replyQuoteTheirs: { borderBottomLeftRadius: 4 },
   replyQuoteName: { marginBottom: 1 },
+  // Mini media preview shown in a reply quote / reply bar for photo/GIF/video replies.
+  replyThumb: {
+    borderRadius: radius.md,
+    overflow: 'hidden',
+    backgroundColor: colors.bg.secondary,
+    borderWidth: 1,
+    borderColor: colors.bg.divider,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  replyThumbPlay: {
+    position: 'absolute',
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: 'rgba(0, 0, 0, 0.45)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   // Fixed-width gutter for the sender avatar; empty on continuation bubbles so the
   // whole run stays left-aligned to the same edge.
   avatarSlot: { width: 28, marginRight: spacing.xs, marginBottom: spacing.xs },
@@ -3688,6 +4153,17 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
     borderRadius: radius.sm,
     backgroundColor: 'rgba(0, 0, 0, 0.55)',
+  },
+  videoMuteBtn: {
+    position: 'absolute',
+    right: spacing.xs,
+    bottom: spacing.xs,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(0, 0, 0, 0.5)',
   },
   videoDurationText: { fontSize: 11, lineHeight: 14 },
   // Centered "Preparing video…" overlay shown while a clip transcodes + uploads.

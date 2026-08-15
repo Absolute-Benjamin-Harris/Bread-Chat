@@ -15,13 +15,23 @@ import { AppStackParamList } from '../app/AppNavigator';
 import { colors, Icon, radius, spacing, Surface, Text } from '../theme';
 import { useApp } from '../app/AppContext';
 import { ScreenHeader } from './ScreenHeader';
-import { DebugConnection, DebugInfo, deletedSessionsMessage, formatDebugReport } from './debugReport';
+import {
+  CryptoLog,
+  DebugConnection,
+  DebugInfo,
+  deletedSessionsMessage,
+  formatCryptoLogSection,
+  formatDebugReport,
+} from './debugReport';
 
 type Props = NativeStackScreenProps<AppStackParamList, 'Settings'>;
 
 // Reachability + round-trip latency to the homeserver: a few quick GETs to the
-// unauthenticated /versions endpoint (median of what succeeds). Surfaces the mobile
-// "slow/flaky transport" symptom in the report.
+// unauthenticated /versions endpoint (median of what succeeds). The per-request
+// samples also go in the report IN ORDER: the platform HTTP stack pools the
+// connection, so the first request pays DNS+TCP+TLS while the rest ride the warm
+// connection — cold-vs-warm is what attributes a slow report to the network path
+// rather than the app (see DebugConnection.samples).
 async function pingServer(homeserver: string): Promise<DebugConnection> {
   const url = homeserver.replace(/\/+$/, '') + '/_matrix/client/versions';
   const times: number[] = [];
@@ -35,8 +45,12 @@ async function pingServer(homeserver: string): Promise<DebugConnection> {
     }
   }
   if (times.length === 0) return { reachable: false, latencyMs: null };
-  times.sort((a, b) => a - b);
-  return { reachable: true, latencyMs: times[Math.floor(times.length / 2)] };
+  const sorted = [...times].sort((a, b) => a - b);
+  return {
+    reachable: true,
+    latencyMs: sorted[Math.floor(sorted.length / 2)],
+    samples: times,
+  };
 }
 
 // Settings, pushed from Profile. Currently hosts the Diagnostics tool: a one-tap
@@ -82,7 +96,16 @@ export function SettingsScreen({ navigation }: Props) {
     try {
       const info = await bridge.call<DebugInfo>('getDebugInfo', {});
       const conn = await pingServer(info.homeserver);
-      setReport(formatDebugReport(info, conn, Date.now()));
+      // Crypto-log tail (matrix-sdk-crypto tracing): shows whether a missing message's
+      // room key failed decryption (logged) or never arrived (silent). Best-effort — a
+      // core without the RPC just omits the section.
+      let cryptoSection = '';
+      try {
+        cryptoSection = formatCryptoLogSection(await bridge.call<CryptoLog>('getCryptoLog', {}));
+      } catch {
+        /* section omitted */
+      }
+      setReport(formatDebugReport(info, conn, Date.now()) + cryptoSection);
     } catch (e) {
       setReport(`Couldn't gather diagnostics:\n${String(e)}`);
     } finally {

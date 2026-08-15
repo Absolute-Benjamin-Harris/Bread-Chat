@@ -49,6 +49,8 @@ import { CustomiseScreen } from './CustomiseScreen';
 import { SearchModal } from './SearchModal';
 import { MediaSection } from './MediaSection';
 import { SubgroupsModal } from './Subgroups';
+import { EventsModal } from './EventsModal';
+import { resyncRoomState } from './roomStateOverrides';
 import { RoomMember, useRoomMembers } from './useRoomMembers';
 import { useRoom } from './useRoom';
 import { useChatBackgroundImage } from './useChatBackgroundImage';
@@ -80,6 +82,11 @@ export function ChatDetailsScreen({ navigation, route }: Props) {
     setChatTheme,
     setChatBackground,
     setChatBackgroundImage,
+    createEvent,
+    editEvent,
+    deleteEvent,
+    getEvents,
+    toggleReaction,
     // Seed with the theme ChatScreen passed so the page opens on the right theme
     // instead of flashing the default until this screen's own load resolves.
   } = useRoom(bridge, roomId, {
@@ -117,7 +124,9 @@ export function ChatDetailsScreen({ navigation, route }: Props) {
   const isGroup = room ? !isDmRoom(room) : members.length > 2;
   // A DM's 4 actions sit in one 1×4 row (25% columns); a group's 6 form a 3×2 grid
   // (the default 33% columns).
-  const actionWidth = isGroup ? undefined : styles.actionQuarter;
+  // Balance the action grid so the last row is never a lone orphan: a group's 7 actions lay
+  // out 4 + 3 (4-up), a DM's 5 lay out 3 + 2 (3-up), and partial rows centre (see `actions`).
+  const actionWidth = isGroup ? styles.actionQuarter : undefined;
   // For a DM, the identity photo is the other person's profile pic (falling back
   // to their pastel + initial inside UserAvatar). Groups keep the letter + badge.
   const dmCounterpart = !isGroup ? members.find((m) => !m.isSelf) : undefined;
@@ -128,6 +137,8 @@ export function ChatDetailsScreen({ navigation, route }: Props) {
   const [groupCamera, setGroupCamera] = useState(false);
   // The "Sub-groups" sheet: lists this group's sub-groups (create/edit/delete inside).
   const [subgroupsOpen, setSubgroupsOpen] = useState(false);
+  // The "Events" sheet: lists this chat's events + a create form; RSVP inside.
+  const [eventsOpen, setEventsOpen] = useState(false);
   // A photo shot with the round camera, awaiting the circular confirm before upload.
   const [groupShotUri, setGroupShotUri] = useState<string | null>(null);
   const [savingGroupShot, setSavingGroupShot] = useState(false);
@@ -237,6 +248,29 @@ export function ChatDetailsScreen({ navigation, route }: Props) {
     }
   };
 
+  // Force-resync this room's members + state from the server, then let the emitted
+  // 'rooms-changed'/'timeline-changed' rebuild the title, group pic, nicknames and member
+  // list. Fixes stale info after someone's added or when you joined after it was set —
+  // lazy member loading otherwise leaves it missing until those members send a message.
+  const [resyncing, setResyncing] = useState(false);
+  const onResync = async () => {
+    if (resyncing) return;
+    setResyncing(true);
+    try {
+      // Reads the room's state directly from the server (bypassing the flaky /sync delivery)
+      // and stashes it as a shared override so the background/theme/nickname show across every
+      // screen. 0 state events means it didn't land (a room always has core state) — retry.
+      const count = await resyncRoomState(writeBridge, roomId);
+      if (count === 0) {
+        Alert.alert('Couldn’t reach the server', 'Chat info didn’t load — try Resync again in a moment.');
+      }
+    } catch {
+      // best-effort; the live sync still reconciles on its own eventually
+    } finally {
+      setResyncing(false);
+    }
+  };
+
   // Leave the group: same confirm copy + `leaveRoom` RPC the room list uses (via
   // roomActionSpec), then return to the chats list since this room is now gone.
   const confirmLeave = () => {
@@ -340,19 +374,21 @@ export function ChatDetailsScreen({ navigation, route }: Props) {
           {/* Add only makes sense for groups — inviting into a DM would leak its
               history and turn the 1:1 into a group. */}
           {isGroup && (
-            <ActionButton icon="user-plus" label="Add" accent={themeAccent} onPress={() => setAdding(true)} />
+            <ActionButton icon="user-plus" label="Add" accent={themeAccent} style={actionWidth} onPress={() => setAdding(true)} />
           )}
           {isGroup && (
             <ActionButton
               icon="users"
               label="Sub-groups"
               accent={themeAccent}
+              style={actionWidth}
               onPress={() => setSubgroupsOpen(true)}
             />
           )}
           <ActionButton icon="tag" label="Nicknames" accent={themeAccent} style={actionWidth} onPress={() => setEditingNicknames(true)} />
           <ActionButton icon="droplet" label="Customise" accent={themeAccent} style={actionWidth} onPress={() => setCustomising(true)} />
           <ActionButton icon="search" label="Search" accent={themeAccent} style={actionWidth} onPress={() => setSearching(true)} />
+          <ActionButton icon="calendar" label="Events" accent={themeAccent} style={actionWidth} onPress={() => setEventsOpen(true)} />
           <ActionButton
             icon={muted ? 'bell-off' : 'bell'}
             label={muted ? 'Muted' : 'Mute'}
@@ -381,6 +417,20 @@ export function ChatDetailsScreen({ navigation, route }: Props) {
             </React.Fragment>
           ))}
         </View>
+
+        {/* Pull the latest names, group picture and nicknames from the server — useful when
+            someone was just added or you joined after the details were set. */}
+        <Button
+          title="Resync Chat Info"
+          variant="secondary"
+          onPress={onResync}
+          busy={resyncing}
+          style={styles.resyncBtn}
+          testID="resync-chat-info"
+        />
+        <Text variant="meta" color={colors.text.tertiary} style={styles.resyncHint}>
+          Refresh names, group photo and nicknames if they’re missing or out of date.
+        </Text>
 
         {/* Leave works for any chat — a group or a 1:1 DM; the copy just adapts. */}
         <Button
@@ -425,6 +475,24 @@ export function ChatDetailsScreen({ navigation, route }: Props) {
         accent={themeAccent}
         bridge={bridge}
         onClose={() => setSubgroupsOpen(false)}
+      />
+
+      <EventsModal
+        visible={eventsOpen}
+        onClose={() => setEventsOpen(false)}
+        accent={themeAccent}
+        memberIds={members.map((m) => m.userId)}
+        me={session.userId}
+        nameFor={(userId) => displayNameWithNickname(nicknames[userId], userId)}
+        avatarFor={(userId) => members.find((m) => m.userId === userId)?.avatarUrl ?? null}
+        bridge={bridge}
+        createEvent={createEvent}
+        editEvent={editEvent}
+        deleteEvent={deleteEvent}
+        getEvents={getEvents}
+        onRsvp={(eventId, keys) =>
+          keys.forEach((k) => void toggleReaction(eventId, k).catch(() => {}))
+        }
       />
 
       <NicknamesModal
@@ -872,15 +940,16 @@ const styles = StyleSheet.create({
   nameEditable: { textAlign: 'center', flexShrink: 1 },
   actions: {
     flexDirection: 'row',
-    // A fixed 3-per-row grid: the six group actions lay out as a tidy 3×2 block
-    // (rather than being squeezed onto one line), and a DM's four fall to 3 + 1.
+    // A balanced grid: groups go 4-up (7 → 4 + 3), DMs 3-up (5 → 3 + 2). `justifyContent:
+    // center` centres a partial last row so it reads as intentional, not a left-hugged orphan.
     flexWrap: 'wrap',
+    justifyContent: 'center',
     rowGap: spacing.lg,
     paddingHorizontal: spacing.lg,
     marginBottom: spacing.xl,
   },
   action: { alignItems: 'center', gap: spacing.xs, width: '33.33%' },
-  // DM override: 4 actions across a single row.
+  // Group override: 4 actions across.
   actionQuarter: { width: '25%' },
   actionCircle: {
     width: 52,
@@ -897,6 +966,8 @@ const styles = StyleSheet.create({
   // Flat member rows on the page (no grey card), with dividers inset past the avatar.
   membersList: {},
   memberDivider: { marginLeft: spacing.xl + 40 + spacing.md, marginRight: spacing.xl },
+  resyncBtn: { marginHorizontal: spacing.xl, marginTop: spacing.xl },
+  resyncHint: { marginHorizontal: spacing.xl, marginTop: spacing.sm, textAlign: 'center' },
   leaveBtn: { marginHorizontal: spacing.xl, marginTop: spacing.xl },
   memberRow: {
     flexDirection: 'row',

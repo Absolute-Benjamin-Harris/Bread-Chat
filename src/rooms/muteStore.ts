@@ -42,6 +42,16 @@ export function setMuteServerSync(fn: ServerSync | null): void {
   serverSync = fn;
 }
 
+// Injected source of mutes applied from a killed-app notification action (the native
+// handler records them; RN drains them here). Kept injectable for the same reasons.
+type MuteDrain = () => Promise<MuteMap>;
+let muteDrain: MuteDrain | null = null;
+
+/** Register the killed-app-mute drain (see useMessageNotifications). */
+export function setMuteDrain(fn: MuteDrain | null): void {
+  muteDrain = fn;
+}
+
 /** Best-effort mirror to the server rule; a failure leaves local muting intact and
  *  is retried on the next launch's reconcile, so it's swallowed (no console noise). */
 function pushServer(roomId: string, muted: boolean): Promise<void> {
@@ -72,8 +82,24 @@ export async function loadMutes(now = Date.now()): Promise<void> {
   } catch {
     parsed = {};
   }
+  // Fold in any mutes applied while the app was killed (via a notification action). The
+  // reconcile below then treats them like any other: a still-active one is re-asserted to
+  // the server (idempotent — the native handler already set it), an already-elapsed timed
+  // one is dropped and its server rule lifted.
+  let drainedAny = false;
+  if (muteDrain) {
+    try {
+      const drained = await muteDrain();
+      if (Object.keys(drained).length > 0) {
+        parsed = { ...parsed, ...drained };
+        drainedAny = true; // SecureStore is now stale — force a persist below
+      }
+    } catch {
+      /* best-effort; a killed-app mute just surfaces on the next launch instead */
+    }
+  }
   const pruned = pruneExpired(parsed, now);
-  const changed = Object.keys(pruned).length !== Object.keys(parsed).length;
+  const changed = drainedAny || Object.keys(pruned).length !== Object.keys(parsed).length;
   cache = pruned;
   emit();
   if (changed) void persist();

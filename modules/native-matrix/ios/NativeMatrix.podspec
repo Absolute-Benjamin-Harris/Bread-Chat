@@ -12,6 +12,9 @@ Pod::Spec.new do |s|
   s.static_framework = true
 
   s.dependency 'ExpoModulesCore'
+  # For the killed-app notification-action handler: NativeMatrixModule registers itself as an
+  # expo-notifications NotificationDelegate (NotificationCenterManager) to service Reply/Mute.
+  s.dependency 'ExpoNotifications'
   # The Rust core lives in its own pod (single owner of the XCFramework, shared with
   # the NSE). NativeMatrixModule.swift does `import NativeMatrixCore`. Declaring the
   # NativeMatrixCore pod for the app target is done via plugins/withNativeMatrixCorePod.js.

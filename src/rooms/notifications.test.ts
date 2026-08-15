@@ -3,9 +3,52 @@ import {
   NOTIFICATION_SOUND,
   NotifyPayload,
   notificationContent,
+  notificationIdsForRoom,
   previewForMessage,
   shouldNotify,
 } from './notifications';
+
+describe('notificationIdsForRoom', () => {
+  const mk = (identifier: string, data: unknown) => ({
+    request: { identifier, content: { data } },
+  });
+  // An iOS server (APNs) push: expo leaves content.data empty for Sygnal/Matrix pushes
+  // and exposes the full userInfo (with top-level room_id) on trigger.payload instead.
+  const mkPush = (identifier: string, payload: unknown) => ({
+    request: { identifier, content: { data: undefined }, trigger: { type: 'push', payload } },
+  });
+
+  it('matches local (roomId) and server-push (room_id) notifications for the room', () => {
+    const presented = [
+      mk('a', { roomId: '!x' }),
+      mk('b', { room_id: '!x' }),
+      mk('c', { roomId: '!y' }),
+      mk('d', {}),
+      mk('e', undefined),
+    ];
+    expect(notificationIdsForRoom(presented, '!x')).toEqual(['a', 'b']);
+  });
+
+  it('matches an iOS server push whose room_id is only on trigger.payload', () => {
+    const presented = [
+      mkPush('p1', { room_id: '!x', event_id: '$1' }),
+      mkPush('p2', { room_id: '!y', event_id: '$2' }),
+    ];
+    expect(notificationIdsForRoom(presented, '!x')).toEqual(['p1']);
+  });
+
+  it('matches whether the room lives on content.data or trigger.payload', () => {
+    const presented = [
+      mk('local', { roomId: '!x' }),
+      mkPush('push', { room_id: '!x' }),
+    ];
+    expect(notificationIdsForRoom(presented, '!x')).toEqual(['local', 'push']);
+  });
+
+  it('returns nothing when no notification belongs to the room', () => {
+    expect(notificationIdsForRoom([mk('a', { roomId: '!y' })], '!x')).toEqual([]);
+  });
+});
 
 describe('previewForMessage', () => {
   it('returns trimmed, single-spaced text for a text message', () => {
@@ -98,6 +141,24 @@ describe('notificationContent', () => {
     expect(c.body).toBe('dinner at 8?');
     expect(c.sound).toBe(MENTION_SOUND);
     expect(c.data.mentioned).toBe(true);
+  });
+
+  it('titles an event by the group and bodies it "<sender> invited you to <event>"', () => {
+    const c = notificationContent({ ...payload, event: { name: 'Movie Night' } });
+    expect(c.title).toBe('Family'); // group → room name
+    expect(c.body).toBe('Sam invited you to Movie Night');
+    expect(c.sound).toBe(NOTIFICATION_SOUND);
+  });
+
+  it('titles an event in a DM by the sender', () => {
+    const c = notificationContent({ ...payload, isDm: true, roomName: 'Sam', event: { name: 'Dinner' } });
+    expect(c.title).toBe('Sam');
+    expect(c.body).toBe('Sam invited you to Dinner');
+  });
+
+  it('falls back when the event has no name', () => {
+    const c = notificationContent({ ...payload, event: { name: '  ' } });
+    expect(c.body).toBe('Sam invited you to an event');
   });
 
   it('titles a DM mention with just the sender', () => {

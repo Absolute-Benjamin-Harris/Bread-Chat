@@ -7,12 +7,16 @@ import { sortRooms } from './roomOrder';
 export function useRooms(bridge: BridgeClient) {
   const [rooms, setRooms] = useState<RoomSnapshot[]>([]);
   const [syncState, setSyncState] = useState<string | null>(null);
+  // True once the first getRooms pull has resolved — lets the screen tell "still
+  // loading" apart from "genuinely no chats" instead of flashing the empty state.
+  const [loaded, setLoaded] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
       // RN owns the display order (invites → pinned → recent) via the pure,
       // unit-tested sortRooms, so the list is correct regardless of host order.
       setRooms(sortRooms(await bridge.call<RoomSnapshot[]>('getRooms')));
+      setLoaded(true);
     } catch {
       // transient; the next 'rooms-changed' will retry
     }
@@ -28,5 +32,5 @@ export function useRooms(bridge: BridgeClient) {
     };
   }, [bridge, refresh]);
 
-  return { rooms, syncState, refresh };
+  return { rooms, syncState, loaded, refresh };
 }

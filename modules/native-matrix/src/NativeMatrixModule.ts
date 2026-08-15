@@ -8,6 +8,13 @@ declare class NativeMatrixModule extends NativeModule<NativeMatrixModuleEvents> 
    * result), rejects when the native handler throws. See NATIVE_CRYPTO_PLAN.md.
    */
   call(method: string, paramsJson: string): Promise<string>;
+
+  /**
+   * Present an in-app QuickLook preview of a local file (`file://…` uri or path). Resolves
+   * once the preview is on screen; rejects if the file is missing or can't be previewed.
+   * iOS only.
+   */
+  previewDocument(uri: string): Promise<void>;
 }
 
 export default requireNativeModule<NativeMatrixModule>('NativeMatrix');

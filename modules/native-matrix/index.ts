@@ -15,3 +15,10 @@ export const nativeMatrixModule: NativeMatrixModuleLike = {
   addEventListener: (listener: (event: NativeMatrixEvent) => void) =>
     NativeMatrix.addListener('onEvent', listener),
 };
+
+/**
+ * Present an in-app QuickLook preview of a local file (PDF/image/doc/…). iOS only — the
+ * caller resolves + decrypts the m.file to a temp `file://` first. Kept off the RPC bridge
+ * because it presents native UI rather than talking to the Rust core.
+ */
+export const previewDocument = (uri: string): Promise<void> => NativeMatrix.previewDocument(uri);

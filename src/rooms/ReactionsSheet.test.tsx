@@ -2,6 +2,7 @@ import React from 'react';
 import { fireEvent, render } from '@testing-library/react-native';
 import { ReactionsSheet, reactorRows, ALL_REACTIONS } from './ReactionsSheet';
 import { Message } from './types';
+import { MatrixBridge } from '../bridge/MatrixBridge';
 
 jest.mock('@expo/vector-icons', () => ({ Feather: 'Feather' }));
 
@@ -19,16 +20,39 @@ const message: Message = {
 };
 
 const nameFor = (u: string) => u.slice(1).split(':')[0]; // '@amy:srv' -> 'amy'
+// No avatars in these fixtures → UserAvatar falls back to the initial (and never calls
+// the bridge, since useAvatarUri short-circuits on a null mxc).
+const avatarFor = () => null;
+const bridge = { call: jest.fn(), on: jest.fn(() => () => {}) } as unknown as MatrixBridge;
+
+const renderSheet = (props: Partial<React.ComponentProps<typeof ReactionsSheet>> = {}) =>
+  render(
+    <ReactionsSheet
+      message={message}
+      nameFor={nameFor}
+      avatarFor={avatarFor}
+      bridge={bridge}
+      onClose={jest.fn()}
+      {...props}
+    />,
+  );
 
 describe('ReactionsSheet', () => {
   it('lists everyone under the All tab by default', async () => {
-    const { getByText } = await render(
-      <ReactionsSheet message={message} nameFor={nameFor} onClose={jest.fn()} />,
-    );
+    const { getByText } = await renderSheet();
     expect(getByText('All 3')).toBeTruthy();
     expect(getByText('amy')).toBeTruthy();
     expect(getByText('ben')).toBeTruthy();
     expect(getByText('cal')).toBeTruthy();
+  });
+
+  it('resolves each reactor’s avatar via avatarFor', async () => {
+    const spy = jest.fn(() => null);
+    await renderSheet({ avatarFor: spy });
+    // One lookup per reactor row shown under "All".
+    expect(spy).toHaveBeenCalledWith('@amy:srv');
+    expect(spy).toHaveBeenCalledWith('@ben:srv');
+    expect(spy).toHaveBeenCalledWith('@cal:srv');
   });
 
   it('derives the reactor rows per selected tab', () => {
@@ -54,9 +78,7 @@ describe('ReactionsSheet', () => {
         { key: 'mxc://srv/pic', count: 1, mine: false, senders: ['@dan:srv'], image: true },
       ],
     };
-    const { getByText, queryByText } = await render(
-      <ReactionsSheet message={withImage} nameFor={nameFor} onClose={jest.fn()} />,
-    );
+    const { getByText, queryByText } = await renderSheet({ message: withImage });
     expect(getByText('All 3')).toBeTruthy(); // still 3, the image reaction is excluded
     expect(queryByText('dan')).toBeNull();
     expect(queryByText(/mxc:/)).toBeNull();
@@ -64,9 +86,7 @@ describe('ReactionsSheet', () => {
 
   it('closes when the backdrop is tapped', async () => {
     const onClose = jest.fn();
-    const { getByTestId } = await render(
-      <ReactionsSheet message={message} nameFor={nameFor} onClose={onClose} />,
-    );
+    const { getByTestId } = await renderSheet({ onClose });
     fireEvent.press(getByTestId('reactions-backdrop'));
     expect(onClose).toHaveBeenCalledTimes(1);
   });

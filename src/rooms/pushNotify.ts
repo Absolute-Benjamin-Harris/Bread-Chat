@@ -41,6 +41,8 @@ export interface DecryptResult {
   roomName?: string;
   mentioned?: boolean;
   roomId?: string;
+  isEvent?: boolean; // a chat-event announcement → "<sender> invited you to <event>"
+  eventName?: string;
 }
 
 export interface PushNotification {
@@ -58,10 +60,20 @@ export interface PushNotification {
 export function notificationFromDecryptResult(res: DecryptResult): PushNotification {
   const body = (res.body ?? '').trim();
   const base = { roomId: res.roomId, roomName: res.roomName };
-  if (!res.decrypted || !body) {
+  if (!res.decrypted) {
     return { title: 'Bread Chat', body: 'New message', mentioned: false, ...base };
   }
   const name = (res.senderName && res.senderName.trim()) || res.sender || 'Bread Chat';
+  // An event invite: titled by group name (group) / sender (DM), bodied "<sender> invited…".
+  if (res.isEvent) {
+    const eventName = (res.eventName ?? '').trim() || 'an event';
+    const roomName = res.roomName?.trim();
+    const title = !res.isDm && roomName ? roomName : name;
+    return { title, body: `${name} invited you to ${eventName}`, mentioned: false, ...base };
+  }
+  if (!body) {
+    return { title: 'Bread Chat', body: 'New message', mentioned: false, ...base };
+  }
   if (res.mentioned) {
     return { title: `${name} mentioned you`, body, mentioned: true, ...base };
   }

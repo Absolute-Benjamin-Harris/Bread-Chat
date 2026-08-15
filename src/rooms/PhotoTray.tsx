@@ -5,6 +5,7 @@ import {
   Dimensions,
   FlatList,
   Linking,
+  Modal,
   StyleSheet,
   TouchableOpacity,
   View,
@@ -12,6 +13,7 @@ import {
 // expo-image (not RN's <Image>) — its iOS loader resolves `ph://` photo-library
 // URIs, which RN's built-in loader can't.
 import { Image } from 'expo-image';
+import { useVideoPlayer, VideoView } from 'expo-video';
 import { PanGestureHandler, State } from 'react-native-gesture-handler';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as MediaLibrary from 'expo-media-library/legacy';
@@ -25,6 +27,7 @@ import {
   toggleSelection,
 } from './photoTrayState';
 import { formatDuration } from './videoMeta';
+import { resolveVideoAssetFile, useAssetFileUri } from './mediaAssets';
 
 // A tight photo-grid gutter — deliberately smaller than the spacing tokens (which
 // are tuned for UI chrome, not a Photos-style mosaic).
@@ -78,6 +81,8 @@ export function PhotoTray({
   const [selected, setSelected] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [tab, setTab] = useState<MediaTab>('all');
+  // Long-pressed asset shown full-screen with a Send button, or null when the preview is closed.
+  const [preview, setPreview] = useState<Asset | null>(null);
   const cursor = useRef<{ after?: string; hasNext: boolean }>({ hasNext: true });
 
   // Filter the loaded library by the active tab. Selection state is by id, so it
@@ -151,6 +156,41 @@ export function PhotoTray({
   useEffect(() => {
     if (granted && assets.length === 0 && cursor.current.hasNext) void loadMore();
   }, [granted, assets.length, loadMore]);
+
+  // Current assets, read synchronously by the open-refresh effect below without it
+  // re-subscribing on every page load.
+  const assetsRef = useRef(assets);
+  assetsRef.current = assets;
+
+  // Pull the newest library slice and merge any items created since we last looked (a
+  // screenshot or photo taken while the app stayed open) to the front — newest-first, so
+  // they land at the top of the grid.
+  const refreshLatest = useCallback(async () => {
+    try {
+      const page = await MediaLibrary.getAssetsAsync({
+        first: PAGE_SIZE,
+        mediaType: [MediaLibrary.MediaType.photo, MediaLibrary.MediaType.video],
+        sortBy: MediaLibrary.SortBy.creationTime,
+      });
+      setAssets((prev) => {
+        const seen = new Set(prev.map((a) => a.id));
+        const fresh = page.assets.filter((a) => !seen.has(a.id));
+        return fresh.length ? [...fresh, ...prev] : prev;
+      });
+    } catch {
+      /* best-effort; the existing list stays */
+    }
+  }, []);
+
+  // Refresh whenever the tray opens (visible false → true), so newly-taken media shows
+  // without restarting the app. The very first open is covered by the initial-load effect.
+  const prevVisible = useRef(false);
+  useEffect(() => {
+    if (visible && !prevVisible.current && granted && assetsRef.current.length > 0) {
+      void refreshLatest();
+    }
+    prevVisible.current = visible;
+  }, [visible, granted, refreshLatest]);
 
   // A tab can be empty while its media sit deeper in the library (e.g. no videos in
   // the first page). Keep paging until the active tab has something or we run out,
@@ -283,13 +323,13 @@ export function PhotoTray({
           }
           renderItem={({ item }) => (
             <PhotoCell
-              uri={item.uri}
-              isVideo={item.mediaType === MediaLibrary.MediaType.video}
-              durationMs={item.duration * 1000}
+              asset={item}
+              isGif={isGif(item)}
               selected={selected.includes(item.id)}
               order={selected.indexOf(item.id) + 1}
               accent={accent}
               onPress={() => setSelected((prev) => toggleSelection(prev, item.id))}
+              onLongPress={() => setPreview(item)}
             />
           )}
         />
@@ -341,29 +381,134 @@ export function PhotoTray({
           </View>
         </TouchableOpacity>
       )}
+
+      {preview && (
+        <MediaPreview
+          asset={preview}
+          isVideo={isVideo(preview)}
+          accent={accent}
+          onClose={() => setPreview(null)}
+          onSend={() => {
+            const asset = preview;
+            setPreview(null);
+            setSelected([]);
+            onSend([asset]);
+            onClose();
+          }}
+        />
+      )}
     </Animated.View>
   );
 }
 
-function PhotoCell({
-  uri,
+// A long-pressed library item shown full-screen with a Send button. Photos/GIFs render
+// straight from the library uri; a video resolves to its local file (expo-video can't play
+// a `ph://`) and autoplays on loop as a silent preview.
+function MediaPreview({
+  asset,
   isVideo,
-  durationMs,
+  accent,
+  onSend,
+  onClose,
+}: {
+  asset: Asset;
+  isVideo: boolean;
+  accent: string;
+  onSend: () => void;
+  onClose: () => void;
+}) {
+  const insets = useSafeAreaInsets();
+  // GIFs animate only from a resolved file uri; regular photos use the raw library uri.
+  const imageUri = useAssetFileUri(asset, isGifFilename(asset.filename));
+  return (
+    <Modal visible transparent animationType="fade" statusBarTranslucent onRequestClose={onClose}>
+      <View style={styles.previewBackdrop}>
+        {isVideo ? (
+          <VideoPreview asset={asset} />
+        ) : (
+          <Image source={{ uri: imageUri }} style={styles.previewMedia} contentFit="contain" />
+        )}
+        <TouchableOpacity
+          style={[styles.previewClose, { top: insets.top + spacing.sm }]}
+          onPress={onClose}
+          hitSlop={12}
+          accessibilityRole="button"
+          accessibilityLabel="Close preview"
+        >
+          <Icon name="x" size={24} color={colors.text.primary} />
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.previewSend, { backgroundColor: accent, bottom: insets.bottom + spacing.xl }]}
+          onPress={onSend}
+          activeOpacity={0.85}
+          accessibilityRole="button"
+          accessibilityLabel="Send"
+        >
+          <Icon name="arrow-up" size={26} color={colors.text.onAccent} />
+        </TouchableOpacity>
+      </View>
+    </Modal>
+  );
+}
+
+// Split out so `useVideoPlayer` only runs for a video preview. Resolves the library asset to
+// a real playable file first — expo-video can't play a `ph://` reference, and when the info
+// call yields no localUri resolveAssetFile copies the clip to the sandbox instead.
+function VideoPreview({ asset }: { asset: Asset }) {
+  const [uri, setUri] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    resolveVideoAssetFile(asset)
+      .then((u) => alive && setUri(u))
+      .catch(() => alive && setUri(asset.uri));
+    return () => {
+      alive = false;
+    };
+  }, [asset]);
+  if (!uri) {
+    return <ActivityIndicator color={colors.text.primary} />;
+  }
+  return <VideoPreviewPlayer uri={uri} />;
+}
+
+function VideoPreviewPlayer({ uri }: { uri: string }) {
+  const player = useVideoPlayer(uri, (p) => {
+    p.loop = true;
+    p.play();
+  });
+  return <VideoView style={styles.previewMedia} player={player} contentFit="contain" nativeControls={false} />;
+}
+
+function PhotoCell({
+  asset,
+  isGif,
   selected,
   order,
   accent,
   onPress,
+  onLongPress,
 }: {
-  uri: string;
-  isVideo: boolean;
-  durationMs: number;
+  asset: Asset;
+  isGif: boolean;
   selected: boolean;
   order: number;
   accent: string;
   onPress: () => void;
+  onLongPress: () => void;
 }) {
+  const isVideo = asset.mediaType === MediaLibrary.MediaType.video;
+  const durationMs = asset.duration * 1000;
+  // GIFs need a resolved file:// uri to animate — expo-image only shows a static frame for a
+  // ph:// library reference. Other media keep the cheap thumbnail uri.
+  const uri = useAssetFileUri(asset, isGif);
   return (
-    <TouchableOpacity activeOpacity={0.8} onPress={onPress} style={styles.cell}>
+    <TouchableOpacity
+      activeOpacity={0.8}
+      onPress={onPress}
+      onLongPress={onLongPress}
+      delayLongPress={250}
+      style={styles.cell}
+    >
       <Image source={{ uri }} style={styles.thumb} contentFit="cover" recyclingKey={uri} />
       {isVideo && (
         <View style={styles.durationBadge}>
@@ -519,6 +664,33 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bg.elevated,
   },
   editText: { fontSize: 15 },
+  // Full-screen long-press preview.
+  previewBackdrop: {
+    flex: 1,
+    backgroundColor: '#000',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  previewMedia: { width: '100%', height: '100%' },
+  previewClose: {
+    position: 'absolute',
+    left: spacing.lg,
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(0, 0, 0, 0.4)',
+  },
+  previewSend: {
+    position: 'absolute',
+    right: spacing.lg,
+    width: 60,
+    height: 60,
+    borderRadius: 30,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   countBadge: {
     position: 'absolute',
     top: -2,

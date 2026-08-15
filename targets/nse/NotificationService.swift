@@ -1,6 +1,7 @@
 import UserNotifications
 import Foundation
 import Security
+import Intents
 import NativeMatrixCore
 
 // Decrypts an event_id_only push locally: reads the session + SQLite store-encryption
@@ -24,14 +25,71 @@ class NotificationService: UNNotificationServiceExtension {
       return
     }
 
-    func finish(title: String? = nil, body: String, mentioned: Bool = false) {
+    func finish(
+      title: String? = nil,
+      body: String,
+      mentioned: Bool = false,
+      // Communication-notification inputs (avatar as the icon). Absent on the generic
+      // fallback path, where we deliver a plain notification.
+      avatarPath: String? = nil,
+      senderId: String = "",
+      senderName: String = "",
+      isDm: Bool = false,
+      roomName: String? = nil,
+      roomId: String = ""
+    ) {
       if let title { bestAttempt.title = title }
       bestAttempt.body = body
+      // Long-press actions (Reply + mute durations). The category is registered by the app
+      // (setNotificationCategoryAsync); the system matches this id to it when displaying.
+      bestAttempt.categoryIdentifier = "breadchat.message"
       // An @-mention (direct, via a sub-group, or @Everyone) gets the distinct mention
       // sound even on the lock screen — matching the app-foreground notification. The
       // sound file is bundled in the main app (see app.json / pbxproj: mention.wav).
       if mentioned {
         bestAttempt.sound = UNNotificationSound(named: UNNotificationSoundName("mention.wav"))
+      }
+      // Upgrade to a communication notification so the sender's profile pic (DM) or the
+      // group's image shows as the notification icon. Needs the app's Communication
+      // Notifications entitlement; if that's missing, `updating(from:)` throws and we fall
+      // back to the plain notification below. `avatarPath` was written by the Rust core.
+      if let avatarPath, FileManager.default.fileExists(atPath: avatarPath) {
+        // File-backed INImage: INImage(imageData:) is unreliable for communication-notification
+        // avatars (system ignores it → falls back to the app icon). The Rust core already wrote
+        // this file into the shared container.
+        let image = INImage(url: URL(fileURLWithPath: avatarPath))
+        // A DM keys the person by the sender; a group's icon is the room image.
+        let handleValue = isDm ? (senderId.isEmpty ? roomId : senderId) : roomId
+        let display = senderName.isEmpty ? (roomName ?? "") : senderName
+        let person = INPerson(
+          personHandle: INPersonHandle(value: handleValue, type: .unknown),
+          nameComponents: nil, displayName: display, image: image,
+          contactIdentifier: nil, customIdentifier: nil
+        )
+        let intent = INSendMessageIntent(
+          recipients: nil,
+          outgoingMessageType: .outgoingMessageText,
+          content: body,
+          speakableGroupName: isDm ? nil : INSpeakableString(spokenPhrase: roomName ?? ""),
+          conversationIdentifier: roomId,
+          serviceName: nil,
+          sender: person,
+          attachments: nil
+        )
+        // The avatar must be set on the intent parameter, not just the INPerson, or the system
+        // ignores it: a DM's on the sender, a group's on the conversation name.
+        if isDm {
+          intent.setImage(image, forParameterNamed: \.sender)
+        } else {
+          intent.setImage(image, forParameterNamed: \.speakableGroupName)
+        }
+        let interaction = INInteraction(intent: intent, response: nil)
+        interaction.direction = .incoming
+        interaction.donate(completion: nil)
+        if let updated = try? bestAttempt.updating(from: intent) {
+          contentHandler(updated)
+          return
+        }
       }
       contentHandler(bestAttempt)
     }
@@ -77,15 +135,66 @@ class NotificationService: UNNotificationServiceExtension {
         let mentioned = (obj["mentioned"] as? Bool) == true
         let isDm = (obj["isDm"] as? Bool) == true
         let roomName = (obj["roomName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        if mentioned {
+        // Avatar image (sender's for a DM, room's for a group) the Rust core resolved into
+        // the shared container; drives the communication-notification icon.
+        let avatarPath = (obj["avatarPath"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let senderId = (obj["sender"] as? String) ?? ""
+        let isMeteor = (obj["isMeteor"] as? Bool) == true
+        let isEvent = (obj["isEvent"] as? Bool) == true
+        let eventName = (obj["eventName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? body
+        if isEvent {
+          // "<name> invited you to <event>" — group titled by chat name, DM by the sender.
+          let inviteBody = "\(name) invited you to \(eventName)"
+          if !isDm, let roomName {
+            finish(
+              title: roomName, body: inviteBody,
+              avatarPath: avatarPath, senderId: senderId, senderName: name,
+              isDm: false, roomName: roomName, roomId: roomId
+            )
+          } else {
+            finish(
+              title: name, body: inviteBody,
+              avatarPath: avatarPath, senderId: senderId, senderName: name,
+              isDm: true, roomName: nil, roomId: roomId
+            )
+          }
+        } else if isMeteor {
+          // "<name> sent a Meteor" — a group is titled by the chat name, a DM by the sender.
+          // `body` is already "sent a Meteor" from the core.
+          if !isDm, let roomName {
+            finish(
+              title: roomName, body: "\(name) \(body)",
+              avatarPath: avatarPath, senderId: senderId, senderName: name,
+              isDm: false, roomName: roomName, roomId: roomId
+            )
+          } else {
+            finish(
+              title: name, body: body,
+              avatarPath: avatarPath, senderId: senderId, senderName: name,
+              isDm: true, roomName: nil, roomId: roomId
+            )
+          }
+        } else if mentioned {
           // A mention keeps its distinct "X mentioned you" title + mention sound.
-          finish(title: "\(name) mentioned you", body: body, mentioned: true)
+          finish(
+            title: "\(name) mentioned you", body: body, mentioned: true,
+            avatarPath: avatarPath, senderId: senderId, senderName: name,
+            isDm: isDm, roomName: roomName, roomId: roomId
+          )
         } else if !isDm, let roomName {
           // Group: the chat name is the title, the body is prefixed with the sender.
-          finish(title: roomName, body: "\(name): \(body)")
+          finish(
+            title: roomName, body: "\(name): \(body)",
+            avatarPath: avatarPath, senderId: senderId, senderName: name,
+            isDm: false, roomName: roomName, roomId: roomId
+          )
         } else {
           // DM (or a group with no resolvable name): sender as title, message as body.
-          finish(title: name, body: body)
+          finish(
+            title: name, body: body,
+            avatarPath: avatarPath, senderId: senderId, senderName: name,
+            isDm: true, roomName: nil, roomId: roomId
+          )
         }
       } else {
         finish(body: "New message")

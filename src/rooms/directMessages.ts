@@ -256,6 +256,19 @@ export function meteorNoticeText(mine: boolean, senderUserId: string): string {
   return `${who} sent a Meteor ☄️`;
 }
 
+/** Timeline notice for an RSVP, e.g. "Sam is going to “Dinner”" / "You can’t make “Dinner”". */
+export function rsvpNoticeText(
+  mine: boolean,
+  senderUserId: string,
+  response: 'going' | 'declined',
+  eventName: string,
+): string {
+  const who = mine ? 'You' : displayNameForUser({ userId: senderUserId, displayName: null });
+  const ev = eventName.trim() ? `“${eventName.trim()}”` : 'the event';
+  if (response === 'going') return mine ? `You’re going to ${ev}` : `${who} is going to ${ev}`;
+  return mine ? `You can’t make ${ev}` : `${who} can’t make ${ev}`;
+}
+
 /** Timeline notice for a sub-group being created, e.g. "Sam created the sub-group “Drivers”". */
 export function subgroupCreatedNoticeText(mine: boolean, senderUserId: string, name: string): string {
   const who = mine ? 'You' : displayNameForUser({ userId: senderUserId, displayName: null });

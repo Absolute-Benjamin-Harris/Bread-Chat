@@ -78,7 +78,8 @@ export function MessageActionsOverlay({
   accent?: string;
   quickReactions: string[];
   onReact: (key: string) => void;
-  // Camera in the reaction bar: take a photo to react with (a circular cutout).
+  // Camera button in the reaction bar: prompts to take or upload a photo to react with
+  // (a circular cutout). The parent drives the take-vs-upload choice.
   onReactImage: () => void;
   onMore: () => void;
   // Edit the personal quick-reaction bar (the pencil above the reactions).

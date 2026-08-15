@@ -40,37 +40,45 @@ describe('stickersFromReactions', () => {
 });
 
 describe('placeReactions', () => {
-  const EDGES = ['top', 'right', 'bottom', 'left'];
+  // Inner-side edge set: a right-aligned (mine) bubble skips its `right` edge, a
+  // left-aligned bubble skips `left`, so stickers never sit against the phone's edge.
+  const edgesFor = (mine: boolean) => (mine ? ['top', 'bottom', 'left'] : ['top', 'bottom', 'right']);
 
   it('is deterministic for a given seed (stable across re-renders)', () => {
-    expect(placeReactions('$evt', 4)).toEqual(placeReactions('$evt', 4));
+    expect(placeReactions('$evt', 4, false)).toEqual(placeReactions('$evt', 4, false));
   });
 
-  it('returns a placement per sticker, each in range', () => {
-    const places = placeReactions('$evt', 5);
-    expect(places).toHaveLength(5);
-    for (const p of places) {
-      expect(EDGES).toContain(p.edge);
-      expect(p.pos).toBeGreaterThanOrEqual(8);
-      expect(p.pos).toBeLessThanOrEqual(92);
-      expect(Math.abs(p.dx)).toBeLessThanOrEqual(4);
-      expect(Math.abs(p.dy)).toBeLessThanOrEqual(4);
-      expect(Math.abs(p.rot)).toBeLessThanOrEqual(15);
+  it('returns a placement per sticker, each on an allowed inner edge + in range', () => {
+    for (const mine of [true, false]) {
+      const places = placeReactions('$evt', 5, mine);
+      expect(places).toHaveLength(5);
+      for (const p of places) {
+        expect(edgesFor(mine)).toContain(p.edge);
+        expect(p.pos).toBeGreaterThanOrEqual(8);
+        expect(p.pos).toBeLessThanOrEqual(92);
+        expect(Math.abs(p.dx)).toBeLessThanOrEqual(4);
+        expect(Math.abs(p.dy)).toBeLessThanOrEqual(4);
+        expect(Math.abs(p.rot)).toBeLessThanOrEqual(15);
+      }
     }
   });
 
+  it('never clings to the phone-edge side (mine→never right, theirs→never left)', () => {
+    const mineEdges = placeReactions('$evt', REACTION_SLOTS, true).map((p) => p.edge);
+    expect(mineEdges).not.toContain('right');
+    const theirsEdges = placeReactions('$evt', REACTION_SLOTS, false).map((p) => p.edge);
+    expect(theirsEdges).not.toContain('left');
+  });
+
   it('scatters rather than snapping to an even pattern', () => {
-    // A full set should spread over several edges and distinct positions — not the
-    // old evenly-spaced ring. (Seeded, so this is a stable property of the hash.)
-    const places = placeReactions('$evt', REACTION_SLOTS);
+    const places = placeReactions('$evt', REACTION_SLOTS, false);
     expect(new Set(places.map((p) => p.edge)).size).toBeGreaterThan(1);
     expect(new Set(places.map((p) => p.pos)).size).toBeGreaterThan(1);
   });
 
   it('varies the first sticker by seed', () => {
-    // Different messages shouldn't all clump their first sticker in one spot.
     const firsts = ['$a', '$b', '$c', '$d', '$e'].map((s) => {
-      const p = placeReactions(s, 3)[0];
+      const p = placeReactions(s, 3, false)[0];
       return `${p.edge}:${p.pos}`;
     });
     expect(new Set(firsts).size).toBeGreaterThan(1);
@@ -79,23 +87,25 @@ describe('placeReactions', () => {
 
 describe('reactionEdges', () => {
   it('reports no edges when there are no reactions', () => {
-    expect(reactionEdges('$evt', [])).toEqual({ top: false, bottom: false, left: false, right: false });
+    expect(reactionEdges('$evt', [], false)).toEqual({ top: false, bottom: false, left: false, right: false });
   });
 
   it('flags exactly the edges the placements land on', () => {
-    for (const seed of ['$a', '$b', '$c', '$d']) {
-      const present = new Set(placeReactions(seed, 5).map((p) => p.edge));
-      const edges = reactionEdges(seed, [r('👍', 5)]);
-      expect(edges.top).toBe(present.has('top'));
-      expect(edges.bottom).toBe(present.has('bottom'));
-      expect(edges.left).toBe(present.has('left'));
-      expect(edges.right).toBe(present.has('right'));
+    for (const mine of [true, false]) {
+      for (const seed of ['$a', '$b', '$c', '$d']) {
+        const present = new Set(placeReactions(seed, 5, mine).map((p) => p.edge));
+        const edges = reactionEdges(seed, [r('👍', 5)], mine);
+        expect(edges.top).toBe(present.has('top'));
+        expect(edges.bottom).toBe(present.has('bottom'));
+        expect(edges.left).toBe(present.has('left'));
+        expect(edges.right).toBe(present.has('right'));
+      }
     }
   });
 
   it('flags a single edge for a single sticker', () => {
-    const edges = reactionEdges('$evt', [r('👍', 1)]);
+    const edges = reactionEdges('$evt', [r('👍', 1)], false);
     expect(Object.values(edges).filter(Boolean)).toHaveLength(1);
-    expect(edges[placeReactions('$evt', 1)[0].edge]).toBe(true);
+    expect(edges[placeReactions('$evt', 1, false)[0].edge]).toBe(true);
   });
 });

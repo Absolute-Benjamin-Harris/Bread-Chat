@@ -30,6 +30,8 @@ export interface NotifyPayload {
   isDm: boolean;
   mine: boolean;
   mentioned?: boolean; // I'm intentionally @-mentioned (directly or via @room / a sub-group)
+  avatarUrl?: string | null; // sender's (DM) / room's (group) avatar mxc, for the notification icon
+  event?: { name: string }; // set when this is a chat-event announcement (an invite)
 }
 
 /** App foreground state, mirroring react-native's AppStateStatus values we care about. */
@@ -87,6 +89,18 @@ export function notificationContent(p: NotifyPayload): {
   sound: string;
   data: { roomId: string; roomName: string; mentioned: boolean };
 } {
+  // A chat-event announcement (an invite): titled by sender (DM) / group name, bodied
+  // "<sender> invited you to <event>".
+  if (p.event) {
+    const name = p.event.name.trim() || 'an event';
+    const title = p.isDm ? p.senderName : p.roomName || p.senderName;
+    return {
+      title,
+      body: `${p.senderName} invited you to ${name}`,
+      sound: NOTIFICATION_SOUND,
+      data: { roomId: p.roomId, roomName: p.roomName, mentioned: false },
+    };
+  }
   const preview = previewForMessage({ msgtype: p.msgtype, body: p.body, mimetype: p.mimetype });
   // An @-mention gets a distinct title ("X mentioned you") + the mention sound so it
   // stands out from an ordinary message. In a group we still show the sender's preview.
@@ -107,4 +121,38 @@ export function notificationContent(p: NotifyPayload): {
     sound: NOTIFICATION_SOUND,
     data: { roomId: p.roomId, roomName: p.roomName, mentioned: false },
   };
+}
+
+/**
+ * Identifiers of the currently-presented notifications that belong to `roomId`, so opening a
+ * chat (or returning to it) can dismiss them. Two shapes have to be matched:
+ *
+ * - Our rich LOCAL notification (and Android's FCM data push) tags the room under
+ *   `content.data.roomId` / `content.data.room_id`.
+ * - The iOS SERVER push is the tricky one: expo-notifications only fills `content.data` from
+ *   `userInfo["body"]` for remote notifications (its own push service's wrapper), which our
+ *   Sygnal/Matrix pushes don't use — they put `room_id` at the top level of the APNs payload.
+ *   For those, the full `userInfo` (with `room_id`) is exposed on `request.trigger.payload`
+ *   instead, so we have to check there too or lock-screen pushes never get cleared.
+ *
+ * Pure, so the matching is unit-tested; the hook wires it to expo-notifications' present/dismiss
+ * APIs.
+ */
+export function notificationIdsForRoom(
+  // `trigger` is `unknown` because expo's NotificationTrigger is a wide union; only the push
+  // variant carries `payload`, which we read defensively.
+  presented: {
+    request: { identifier: string; content: { data?: unknown }; trigger?: unknown };
+  }[],
+  roomId: string,
+): string[] {
+  const matchesRoom = (src: unknown): boolean => {
+    const d = (src ?? {}) as { roomId?: unknown; room_id?: unknown };
+    return d.roomId === roomId || d.room_id === roomId;
+  };
+  const payloadOf = (trigger: unknown): unknown =>
+    trigger && typeof trigger === 'object' ? (trigger as { payload?: unknown }).payload : undefined;
+  return presented
+    .filter((n) => matchesRoom(n.request.content.data) || matchesRoom(payloadOf(n.request.trigger)))
+    .map((n) => n.request.identifier);
 }

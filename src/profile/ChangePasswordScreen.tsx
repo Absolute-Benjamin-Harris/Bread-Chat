@@ -7,6 +7,7 @@ import { useApp } from '../app/AppContext';
 import { AppStackParamList } from '../app/AppNavigator';
 import { colors, GradientGlowButton, spacing, Text } from '../theme';
 import { Field } from '../auth/ui';
+import { friendlyAuthError } from '../auth/authErrors';
 import { validatePasswordChange } from './passwordChange';
 import { ScreenHeader } from './ScreenHeader';
 
@@ -33,7 +34,7 @@ export function ChangePasswordScreen({ navigation }: Props) {
       await bridge.call('changePassword', { currentPassword: current, newPassword: next });
       setDone(true);
     } catch (e) {
-      setError(String((e as Error)?.message ?? e));
+      setError(friendlyAuthError(e, 'changePassword'));
     } finally {
       setBusy(false);
     }

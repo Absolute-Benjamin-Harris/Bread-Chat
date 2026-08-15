@@ -10,6 +10,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import * as FileSystem from 'expo-file-system/legacy';
 import { useNavigation, useRoute, type RouteProp } from '@react-navigation/native';
 import { colors, Icon, radius, spacing, Text } from '../theme';
 import { UserAvatar } from '../profile/UserAvatar';
@@ -29,6 +30,9 @@ import type { AppStackParamList } from '../app/AppNavigator';
 // optional message, and a multi-select list of the user's chats, then sends E2EE via the same
 // bridge calls the composer uses. Downscale of shared images matches ChatScreen.sendPhotoFromUri.
 const MAX_PHOTO_EDGE = 2048;
+// Cap a shared file: it crosses the bridge as base64 (~1.33×), so keep it memory-safe.
+const MAX_SHARED_FILE_BYTES = 100 * 1024 * 1024;
+const MAX_SHARED_FILE_LABEL = '100 MB';
 
 export function ShareIntoChatScreen() {
   const { bridge } = useApp();
@@ -80,6 +84,21 @@ export function ShareIntoChatScreen() {
             );
           } catch {
             /* skip one unreadable image rather than failing the whole share */
+          }
+        }
+        // Shared non-image files → m.file. Read the copied file as base64 and send with its
+        // real mimetype (send_media infers m.file). Skip an oversized file rather than OOM.
+        for (const f of content.files) {
+          try {
+            const info = await FileSystem.getInfoAsync(f.uri);
+            if (info.exists && typeof info.size === 'number' && info.size > MAX_SHARED_FILE_BYTES) {
+              Alert.alert('File too large', `“${f.name}” is over ${MAX_SHARED_FILE_LABEL}.`);
+              continue;
+            }
+            const base64 = await FileSystem.readAsStringAsync(f.uri, { encoding: 'base64' });
+            await bridge.call('sendFile', { roomId, base64, mimetype: f.mimetype, filename: f.name }, 180000);
+          } catch {
+            /* skip one unreadable file rather than failing the whole share */
           }
         }
         if (content.text) await bridge.call('sendMessage', { roomId, text: content.text });
@@ -163,6 +182,14 @@ function SharePreview({ content }: { content: SharedContent }) {
           ))}
         </View>
       )}
+      {content.files.map((f) => (
+        <View key={f.uri} style={styles.fileRow}>
+          <Icon name="file" size={18} color={colors.text.secondary} />
+          <Text variant="body" color={colors.text.primary} numberOfLines={1} style={styles.fileName}>
+            {f.name}
+          </Text>
+        </View>
+      ))}
       {url && <LinkPreviewCard url={url} accent={colors.accent.coral} fullWidth />}
       {caption.length > 0 && (
         <Text
@@ -230,6 +257,8 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
   },
   thumbRow: { flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' },
+  fileRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
+  fileName: { flex: 1 },
   thumb: { width: 64, height: 64, borderRadius: radius.sm, backgroundColor: colors.bg.elevated },
   messageInput: {
     marginHorizontal: spacing.lg,

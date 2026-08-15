@@ -26,6 +26,14 @@ export interface DebugInfo {
 export interface DebugConnection {
   reachable: boolean;
   latencyMs: number | null;
+  /**
+   * Individual ping round-trips in request order. The first opens a fresh
+   * connection (DNS + TCP + TLS), so cold-vs-warm separates handshake cost —
+   * which scales with path round-trips — from steady-state latency. This is the
+   * data that distinguishes "bad route to the server's front door" (all samples
+   * high) from "connection setup amplifying a long path" (first ≫ rest).
+   */
+  samples?: number[];
 }
 
 /** A compact relative-age label ("42s ago", "3h ago", "5d ago"; "never" for < 0). */
@@ -55,6 +63,29 @@ const OTK_LOW = 10;
 // prime driver of key-delivery failures we traced.
 const SPRAWL_OVER = 2;
 
+/** The native `getCryptoLog` snapshot: captured matrix-sdk-crypto tracing lines. */
+export interface CryptoLog {
+  lines: number;
+  log: string;
+}
+
+// How much of the crypto log the report carries. The tail is what matters: the user
+// reproduces the bug, then immediately runs Diagnostics — recent lines show whether a
+// room key was delivered-but-undecryptable (olm failure logged) or never arrived
+// (nothing logged). The full ring stays queryable via getCryptoLog if we need more.
+export const CRYPTO_LOG_TAIL = 80;
+
+/**
+ * Format the crypto-log section appended to the diagnostics report. Empty string when
+ * there is nothing captured (or the RPC failed) so old reports render unchanged.
+ */
+export function formatCryptoLogSection(log: CryptoLog | null, maxLines = CRYPTO_LOG_TAIL): string {
+  if (!log || log.lines <= 0 || !log.log.trim()) return '';
+  const all = log.log.split('\n');
+  const tail = all.slice(-maxLines);
+  return ['', '', `-- crypto log (last ${tail.length} of ${log.lines}) --`, ...tail].join('\n');
+}
+
 /** Build the copy/screenshot-friendly diagnostics report. `now` = Date.now() (injectable). */
 export function formatDebugReport(info: DebugInfo, conn: DebugConnection, now: number): string {
   const L: string[] = [];
@@ -67,6 +98,9 @@ export function formatDebugReport(info: DebugInfo, conn: DebugConnection, now: n
   L.push(
     `reachable: ${yn(conn.reachable)}` + (conn.latencyMs != null ? `  (${conn.latencyMs}ms)` : ''),
   );
+  if (conn.samples && conn.samples.length > 1) {
+    L.push(`ping samples: ${conn.samples.join(' / ')} ms (1st opens a new connection)`);
+  }
   L.push(`last sync: ${agoLabel(info.syncAgoMs)}`);
   L.push('');
   L.push('-- encryption --');

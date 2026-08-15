@@ -10,9 +10,24 @@ import {
   NOTIFICATION_SOUND,
   NotifyPayload,
   notificationContent,
+  notificationIdsForRoom,
   shouldNotify,
 } from './notifications';
-import { isRoomMuted, loadMutes, setMuteServerSync } from './muteStore';
+import { resolveAvatarUri } from '../profile/avatarCache';
+import {
+  MESSAGE_CATEGORY,
+  messageCategoryActions,
+  parseNotificationAction,
+} from './notificationActions';
+import {
+  isRoomMuted,
+  loadMutes,
+  muteRoom,
+  setMuteDrain,
+  setMuteServerSync,
+} from './muteStore';
+import { loadRoomStateOverrides } from './roomStateOverrides';
+import { MuteMap } from './mute';
 import { gatewayUrlForPlatform, pusherForToken } from './pushkey';
 import { registerPushBackgroundTask } from './pushBackgroundTask';
 
@@ -54,6 +69,21 @@ function toActivity(s: AppStateStatus): AppActivity {
   return s === 'active' ? 'active' : s === 'inactive' ? 'inactive' : 'background';
 }
 
+/** Dismiss any presented notifications for a room — called when that chat is opened (or
+ *  re-foregrounded while open) so the user doesn't have to clear them by hand. Best-effort. */
+async function dismissNotificationsForRoom(roomId: string): Promise<void> {
+  try {
+    const presented = await Notifications.getPresentedNotificationsAsync();
+    await Promise.all(
+      notificationIdsForRoom(presented, roomId).map((id) =>
+        Notifications.dismissNotificationAsync(id),
+      ),
+    );
+  } catch {
+    /* best-effort; the notification just lingers until the user clears it */
+  }
+}
+
 /**
  * Wires the webhost 'notify' event to a rich local notification (sender + preview
  * + custom sound), requests permission, sets up the Android channel, and registers
@@ -71,8 +101,20 @@ export function useMessageNotifications(bridge: MatrixBridge, activeRoomId: stri
   // reconciles the server rules (lifting any timed mute that elapsed while away).
   useEffect(() => {
     setMuteServerSync((roomId, muted) => bridge.call('setRoomMuted', { roomId, muted }));
+    // Drain mutes applied from a killed-app notification action so a timed one is lifted on
+    // schedule and the in-app "muted" state is honest. loadMutes folds these in + reconciles.
+    setMuteDrain(async () => {
+      const { path } = await bridge.call<{ path: string }>('appGroupStorePath');
+      return bridge.call<MuteMap>('drainPendingMutes', { storePath: path });
+    });
     void loadMutes();
-    return () => setMuteServerSync(null);
+    // Restore server-recovered chat state (background/theme/nickname) persisted from a prior
+    // resync, so it survives an app relaunch without re-resyncing.
+    void loadRoomStateOverrides();
+    return () => {
+      setMuteServerSync(null);
+      setMuteDrain(null);
+    };
   }, [bridge]);
 
   // Track foreground/background so shouldNotify only fires a local notification
@@ -80,13 +122,24 @@ export function useMessageNotifications(bridge: MatrixBridge, activeRoomId: stri
   useEffect(() => {
     const sub = AppState.addEventListener('change', (s) => {
       const next = toActivity(s);
-      // Coming back to the foreground, re-reconcile mutes so a timed mute that
-      // elapsed while backgrounded is lifted (locally + on the server rule).
-      if (next === 'active' && appState.current !== 'active') void loadMutes();
+      if (next === 'active' && appState.current !== 'active') {
+        // Coming back to the foreground, re-reconcile mutes so a timed mute that
+        // elapsed while backgrounded is lifted (locally + on the server rule).
+        void loadMutes();
+        // If a chat is already open, clear its notifications that arrived while away
+        // (opening the chat wouldn't re-fire the activeRoomId effect below).
+        if (activeRoom.current) void dismissNotificationsForRoom(activeRoom.current);
+      }
       appState.current = next;
     });
     return () => sub.remove();
   }, []);
+
+  // Opening a chat clears its notifications, so a read conversation doesn't leave stale
+  // banners the user has to dismiss by hand (both platforms).
+  useEffect(() => {
+    if (activeRoomId) void dismissNotificationsForRoom(activeRoomId);
+  }, [activeRoomId]);
 
   // Permission → Android channel → APNs pusher, once on mount.
   useEffect(() => {
@@ -101,6 +154,14 @@ export function useMessageNotifications(bridge: MatrixBridge, activeRoomId: stri
         granted = req.granted;
       }
       if (cancelled || !granted) return;
+
+      // Register the long-press actions (Reply + mute durations) once permission is granted.
+      // Both platforms map this category to the notification's action buttons.
+      try {
+        await Notifications.setNotificationCategoryAsync(MESSAGE_CATEGORY, messageCategoryActions);
+      } catch {
+        /* best-effort; notifications still show without actions */
+      }
 
       if (Platform.OS === 'android') {
         await Notifications.setNotificationChannelAsync(ANDROID_CHANNEL_ID, {
@@ -166,45 +227,97 @@ export function useMessageNotifications(bridge: MatrixBridge, activeRoomId: stri
         return;
       }
       const content = notificationContent(p);
-      void Notifications.scheduleNotificationAsync({
-        identifier: p.eventId, // dedupe if the same event notifies twice
-        // `local: true` marks this as our rich in-app notification so the foreground
-        // handler shows it (and suppresses the generic server push instead).
-        content: {
-          title: content.title,
-          body: content.body,
-          sound: CUSTOM_SOUND_BUNDLED ? content.sound : 'default',
-          data: { ...content.data, local: true },
-        },
-        // Android routes the custom sound/importance through the channel (mentions use
-        // their own); iOS shows immediately with the payload sound.
-        trigger:
-          Platform.OS === 'android'
-            ? {
-                type: Notifications.SchedulableTriggerInputTypes.TIME_INTERVAL,
-                seconds: 1,
-                channelId: content.data.mentioned ? ANDROID_MENTION_CHANNEL_ID : ANDROID_CHANNEL_ID,
-              }
-            : null,
-      });
+      // The standard expo-notifications banner — used on Android, and on iOS whenever there's
+      // no avatar to attach. `local: true` marks it as our rich in-app notification so the
+      // foreground handler shows it (and suppresses the generic server push instead).
+      const scheduleExpo = () =>
+        Notifications.scheduleNotificationAsync({
+          identifier: p.eventId, // dedupe if the same event notifies twice
+          content: {
+            title: content.title,
+            body: content.body,
+            sound: CUSTOM_SOUND_BUNDLED ? content.sound : 'default',
+            data: { ...content.data, local: true },
+            categoryIdentifier: MESSAGE_CATEGORY, // Reply + mute long-press actions
+          },
+          // Android routes the custom sound/importance through the channel (mentions use
+          // their own); iOS shows immediately with the payload sound.
+          trigger:
+            Platform.OS === 'android'
+              ? {
+                  type: Notifications.SchedulableTriggerInputTypes.TIME_INTERVAL,
+                  seconds: 1,
+                  channelId: content.data.mentioned ? ANDROID_MENTION_CHANNEL_ID : ANDROID_CHANNEL_ID,
+                }
+              : null,
+        });
+
+      // iOS: present as a communication notification so the sender's pic (DM) / group image
+      // (group) is the icon. Resolve the avatar mxc → base64 and hand it to the native
+      // presenter; fall back to the plain banner if there's no avatar or the native call fails.
+      if (Platform.OS === 'ios' && p.avatarUrl) {
+        void (async () => {
+          try {
+            const dataUri = await resolveAvatarUri(bridge, p.avatarUrl);
+            const avatarBase64 = dataUri && dataUri.includes(',') ? dataUri.split(',')[1] : '';
+            if (avatarBase64) {
+              await bridge.call('presentCommNotification', {
+                eventId: p.eventId,
+                title: content.title,
+                body: content.body,
+                sound: CUSTOM_SOUND_BUNDLED ? content.sound : '',
+                avatarBase64,
+                senderId: p.senderId,
+                senderName: p.senderName,
+                isDm: p.isDm,
+                roomName: p.roomName,
+                roomId: p.roomId,
+                category: MESSAGE_CATEGORY, // Reply + mute long-press actions
+              });
+              return;
+            }
+          } catch {
+            /* fall through to the plain banner */
+          }
+          void scheduleExpo();
+        })();
+        return;
+      }
+      void scheduleExpo();
     });
   }, [bridge]);
 
-  // Tapping a notification opens the room.
+  // Handle a notification response: a Reply action sends inline, a Mute action mutes the
+  // chat, and a plain tap opens the room. This fires while the app is alive or backgrounded;
+  // when the app is KILLED the native handlers take over (they act only when this JS runtime
+  // — and thus the client slot — isn't up), so the two never double-handle the same tap.
   useEffect(() => {
     const sub = Notifications.addNotificationResponseReceivedListener((resp) => {
+      const action = parseNotificationAction(resp);
+      if (action.kind === 'reply') {
+        // Fire-and-forget; the room needn't be open. Failure is swallowed — the message
+        // just doesn't send (the user can open the chat and retry).
+        void bridge.call('sendMessage', { roomId: action.roomId, text: action.text }).catch(() => {});
+        return;
+      }
+      if (action.kind === 'mute') {
+        void muteRoom(action.roomId, action.duration).catch(() => {});
+        return;
+      }
+      // Plain tap → open the room.
       const data = resp.notification.request.content.data as { roomId?: string; roomName?: string };
-      if (data?.roomId && navigationRef.isReady()) {
+      const roomId = action.roomId ?? data?.roomId;
+      if (roomId && navigationRef.isReady()) {
         // Nested navigation to the Chat screen under the root's 'Main' screen. Cast
         // because the container ref is typed to the root param list only.
         (navigationRef.navigate as any)('Main', {
           screen: 'Chat',
-          params: { roomId: data.roomId, roomName: data.roomName ?? '' },
+          params: { roomId, roomName: data?.roomName ?? '' },
         });
       }
     });
     return () => sub.remove();
-  }, []);
+  }, [bridge]);
 }
 
 /** Null-rendering host that runs the notifications hook inside the signed-in tree. */
