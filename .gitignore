@@ -54,6 +54,9 @@ google-services.json
 # (tailnet host, Apple Team ID); local working notes, never publish.
 /release-readiness.md
 /2026-07-30-bread-chat-release-oss-audit.md
+# Internal engineering notes / incident handoffs & briefs — never publish.
+/diagnostics/
+/*-brief.pdf
 
 # Local accounts/contacts reference (personal email, keystore location) — never publish.
 *.local.md

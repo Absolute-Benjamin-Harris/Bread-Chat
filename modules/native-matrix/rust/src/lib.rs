@@ -133,7 +133,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 // ---------------------------------------------------------------------------
 // Crypto log: an in-memory ring of matrix-sdk tracing lines, surfaced through the
 // getCryptoLog RPC into the Diagnostics report. This is the discriminator the UTD
-// investigation lacked (diagnostics/HANDOFF.md): a room key that was DELIVERED but
+// investigation lacked: a room key that was DELIVERED but
 // failed olm decryption (poisoned one-time key / wedged session — client side) logs
 // loudly in matrix-sdk-crypto, while a key that NEVER ARRIVED logs nothing. Metadata
 // only — event/session/device ids, no message content, no tokens — matching the
@@ -142,8 +142,19 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 // ---------------------------------------------------------------------------
 
 /// Max lines kept (a ring: oldest dropped first) and max chars per line.
-const CRYPTO_LOG_CAP: usize = 1200;
-const CRYPTO_LOG_LINE_MAX: usize = 400;
+///
+/// Both values were raised after the first real capture (2026-08-16) proved them
+/// wrong in a way that cost us the answer:
+/// - The old 400-char clip cut every `decrypt_room_event` line *before* its message.
+///   That span's fields (room/event/session/sender ids) alone run ~380 chars, so the
+///   report kept the context and threw away `Failed to decrypt a room event: {e}` —
+///   the one token distinguishing `MissingRoomKey` (never arrived) from an Olm
+///   failure (arrived, undecryptable). 2000 keeps the whole line.
+/// - The old 1200-line ring sounded generous but held only ~34 seconds of a busy
+///   device (the noise below dominated), so the capture window missed the actual
+///   send. 4000 lines with the noise silenced spans many minutes.
+const CRYPTO_LOG_CAP: usize = 4000;
+const CRYPTO_LOG_LINE_MAX: usize = 2000;
 
 fn crypto_log_buf() -> &'static Mutex<std::collections::VecDeque<String>> {
     static B: OnceLock<Mutex<std::collections::VecDeque<String>>> = OnceLock::new();
@@ -195,13 +206,384 @@ fn init_crypto_tracing() {
         let filter = Targets::new()
             .with_default(tracing::level_filters::LevelFilter::WARN)
             .with_target("matrix_sdk_crypto", tracing::level_filters::LevelFilter::DEBUG)
-            .with_target("matrix_sdk::encryption", tracing::level_filters::LevelFilter::DEBUG);
+            .with_target("matrix_sdk::encryption", tracing::level_filters::LevelFilter::DEBUG)
+            // Our own to-device telemetry (log_to_device) — the first-party
+            // "did the key actually arrive?" record, independent of SDK log levels.
+            .with_target(TO_DEVICE_TARGET, tracing::level_filters::LevelFilter::INFO)
+            // Silenced: `matrix_sdk::room` emits an ERROR ("Could not compute power
+            // levels for push conditions") per timeline item whenever the local state
+            // cache lacks power levels — harmless, and in the first real capture it was
+            // the single largest consumer of the ring, evicting the crypto lines we
+            // built this for. The decrypt_room_event WARNs we care about come from
+            // `matrix_sdk_crypto::machine`, so they are unaffected by this.
+            .with_target("matrix_sdk::room", tracing::level_filters::LevelFilter::OFF);
         let layer = tracing_subscriber::fmt::layer()
             .with_ansi(false)
             .with_target(true)
             .with_writer(|| CryptoLogWriter);
         let _ = tracing_subscriber::registry().with(filter).with(layer).try_init();
     });
+}
+
+/// Tracing target for our own to-device telemetry (see `log_to_device`).
+const TO_DEVICE_TARGET: &str = "bread_chat::todevice";
+
+/// Summarise one to-device event for the crypto log. Returns the line body, or None
+/// for the high-volume boring ones we don't want filling the ring.
+///
+/// This is the record the whole UTD investigation turned on: a Megolm room key is
+/// delivered as a to-device event, so this line existing (or not) at the moment a
+/// message was sent is the difference between "the homeserver never delivered the
+/// key" and "it arrived and we failed to decrypt it" — a distinction no amount of
+/// server-side or receiver-health inspection could settle.
+///
+/// Privacy: ids and types only. The `session_key` inside an `m.room_key` is the
+/// actual secret — it is never read here, never logged, and must stay that way.
+fn to_device_line(ev: &matrix_sdk::deserialized_responses::ProcessedToDeviceEvent) -> Option<String> {
+    use matrix_sdk::deserialized_responses::ProcessedToDeviceEvent as P;
+
+    let v: serde_json::Value = serde_json::from_str(ev.as_raw().json().get()).ok()?;
+    let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("(no type)");
+    let sender = v.get("sender").and_then(|s| s.as_str()).unwrap_or("");
+    // Room keys carry the room + session they unlock; that pairing is what lets us
+    // line a delivery up against a specific undecryptable message.
+    let key_ids = |v: &serde_json::Value| {
+        let room = v.pointer("/content/room_id").and_then(|r| r.as_str()).unwrap_or("");
+        let session = v.pointer("/content/session_id").and_then(|s| s.as_str()).unwrap_or("");
+        format!(" room_id={room} session_id={session}")
+    };
+
+    match ev {
+        P::Decrypted { .. } => {
+            let is_key = ty == "m.room_key" || ty == "m.forwarded_room_key";
+            // Decrypted non-key traffic (verification, secret gossip) is noise here.
+            if !is_key {
+                return None;
+            }
+            Some(format!("to-device DECRYPTED type={ty} sender={sender}{}", key_ids(&v)))
+        }
+        // The loud one: the message reached us but Olm could not open it — a wedged or
+        // poisoned session. Always logged, whatever the type.
+        P::UnableToDecrypt { utd_info, .. } => Some(format!(
+            "to-device UNABLE_TO_DECRYPT type={ty} sender={sender} reason={:?}",
+            utd_info.reason
+        )),
+        P::Invalid(_) => Some(format!("to-device INVALID type={ty} sender={sender}")),
+        P::PlainText(_) => {
+            // An unencrypted m.room_key would itself be a red flag worth seeing.
+            if ty == "m.room_key" || ty == "m.forwarded_room_key" {
+                Some(format!("to-device PLAINTEXT type={ty} sender={sender}{}", key_ids(&v)))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Log the interesting to-device events one sync delivered (see `to_device_line`).
+fn log_to_device(events: &[matrix_sdk::deserialized_responses::ProcessedToDeviceEvent]) {
+    for ev in events {
+        if let Some(line) = to_device_line(ev) {
+            tracing::info!(target: TO_DEVICE_TARGET, "{line}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rekey protocol (app-level room-key recovery).
+//
+// The confirmed cause of permanent `missing_megolm_session`
+// (2026-08-16): a SENDER's outbound megolm session is recorded as `Shared` with a
+// receiver's device that never actually got the key. Nothing in Matrix retries — the
+// sender sees the session as shared, and matrix-rust-sdk only ever sends
+// `m.room_key_request` to your OWN devices (`request_recipient = self.user_id()`), so a
+// one-device user has no recovery path at all.
+//
+// We control both ends, so we add the cross-user step the SDK declines to provide: the
+// receiver asks the sender to drop that outbound session. `Room::discard_room_key` makes
+// the sender's NEXT message create a fresh session, which is then shared with everyone —
+// including us. Deliberately plain-text to-device (the payload is a room id, no secrets),
+// exactly as the spec's own `m.room_key_request` is.
+//
+// Scope, honestly: this repairs FUTURE messages. Messages already encrypted with the
+// discarded session stay unreadable — their key is gone from the sender too. It also
+// cannot fix a wedged Olm channel (a fresh megolm key would ride the same broken
+// channel); that case still needs the receiving device to be re-registered.
+// ---------------------------------------------------------------------------
+
+const REKEY_REQUEST_TYPE: &str = "chat.bread.rekey_request";
+/// How long before we'll re-ask about the SAME broken megolm session (see
+/// `auto_request_rekey` for why the key includes the session). One request per session is
+/// normally all that can help, so this is deliberately long — it exists only to eventually
+/// retry a request that was lost in flight, not to nag. A newly-broken session has a new id
+/// and is asked about immediately regardless. The manual chat-info button bypasses this
+/// entirely: a user tapping "Fix missing messages" means now.
+const REKEY_AUTO_COOLDOWN_MS: i64 = 24 * 60 * 60 * 1000;
+/// Throttle on ACTING on inbound requests, so N peers asking at once can't make us rotate
+/// N times (each rotation costs a key share to every device in the room).
+const REKEY_HONOUR_COOLDOWN_MS: i64 = 60 * 1000;
+
+fn rekey_clock() -> &'static Mutex<std::collections::HashMap<String, i64>> {
+    static C: OnceLock<Mutex<std::collections::HashMap<String, i64>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// True if `key` is outside its cooldown, recording `now` when it is. Pure enough to test:
+/// the caller supplies the clock.
+fn cooldown_elapsed(key: &str, window_ms: i64, now: i64) -> bool {
+    let mut map = rekey_clock().lock().unwrap();
+    match map.get(key) {
+        Some(&last) if now.saturating_sub(last) < window_ms => false,
+        _ => {
+            map.insert(key.to_owned(), now);
+            true
+        }
+    }
+}
+
+/// Ask `targets` to drop their outbound megolm session for `room_id`, so their next
+/// message re-shares a fresh key with us. Returns how many users were asked.
+async fn send_rekey_request(
+    client: &matrix_sdk::Client,
+    room_id: &str,
+    targets: &[matrix_sdk::ruma::OwnedUserId],
+) -> Result<usize, CoreError> {
+    use matrix_sdk::ruma::{
+        api::client::to_device::send_event_to_device, to_device::DeviceIdOrAllDevices,
+        TransactionId,
+    };
+    use std::collections::BTreeMap;
+
+    if targets.is_empty() {
+        return Ok(0);
+    }
+    let content = matrix_sdk::ruma::serde::Raw::new(&serde_json::json!({
+        "room_id": room_id,
+        "requesting_device_id": client.device_id().map(|d| d.to_string()).unwrap_or_default(),
+    }))
+    .map_err(fail)?
+    .cast_unchecked();
+
+    let mut messages: send_event_to_device::v3::Messages = BTreeMap::new();
+    for user in targets {
+        let mut per_device = BTreeMap::new();
+        per_device.insert(DeviceIdOrAllDevices::AllDevices, content.clone());
+        messages.insert(user.clone(), per_device);
+    }
+    let request = send_event_to_device::v3::Request::new_raw(
+        REKEY_REQUEST_TYPE.into(),
+        TransactionId::new(),
+        messages,
+    );
+    client.send(request).await.map_err(fail)?;
+    tracing::info!(
+        target: TO_DEVICE_TARGET,
+        "rekey SENT room_id={room_id} targets={}",
+        targets.len()
+    );
+    Ok(targets.len())
+}
+
+/// Every joined member of `room` except me — the default targets when we don't know which
+/// sender is broken (the manual button, which is used precisely when the user can't tell).
+async fn other_members(room: &matrix_sdk::Room, me: &str) -> Vec<matrix_sdk::ruma::OwnedUserId> {
+    room.members_no_sync(matrix_sdk::RoomMemberships::JOIN)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| m.user_id().to_owned())
+        .filter(|u| u.as_str() != me)
+        .collect()
+}
+
+/// Act on an inbound rekey request: drop our outbound session for that room so the next
+/// message we send re-shares to everyone. Ignores requests from anyone who isn't a joined
+/// member of the room in question — the worst a stranger could otherwise do is force
+/// pointless key rotations.
+async fn honour_rekey_request(client: &matrix_sdk::Client, sender: &str, room_id: &str) {
+    use matrix_sdk::ruma::{RoomId, UserId};
+
+    let (Ok(rid), Ok(uid)) = (RoomId::parse(room_id), UserId::parse(sender)) else {
+        return;
+    };
+    let Some(room) = client.get_room(&rid) else { return };
+    let is_member = matches!(
+        room.get_member_no_sync(&uid).await,
+        Ok(Some(m)) if m.membership() == &matrix_sdk::ruma::events::room::member::MembershipState::Join
+    );
+    if !is_member {
+        tracing::warn!(
+            target: TO_DEVICE_TARGET,
+            "rekey IGNORED (not a joined member) room_id={room_id} sender={sender}"
+        );
+        return;
+    }
+    if !cooldown_elapsed(&format!("honour:{room_id}"), REKEY_HONOUR_COOLDOWN_MS, now_ms()) {
+        return;
+    }
+    match room.discard_room_key().await {
+        Ok(()) => tracing::info!(
+            target: TO_DEVICE_TARGET,
+            "rekey HONOURED room_id={room_id} sender={sender} — outbound session discarded, \
+             next message re-shares"
+        ),
+        Err(e) => tracing::warn!(
+            target: TO_DEVICE_TARGET,
+            "rekey FAILED room_id={room_id} sender={sender}: {e}"
+        ),
+    }
+}
+
+/// How often we'll bump our own device list to heal a broken Olm channel. Deliberately
+/// rare: it makes every peer sharing a room with us re-run /keys/query.
+const OLM_HEAL_COOLDOWN_MS: i64 = 60 * 60 * 1000;
+
+/// Re-PUT our own device metadata, which bumps our device-list version on the homeserver.
+/// Every user sharing an encrypted room with us then gets `device_lists.changed`, re-queries
+/// our keys, and — finding an identity key they have no Olm session for — claims a fresh
+/// one-time key and builds a NEW Olm channel to us.
+///
+/// This is the only lever we have for the Olm half of the problem. matrix-sdk 0.18 exposes
+/// no way to unwedge a session or force a key re-query: `Client::base_client` and
+/// `Client::olm_machine` are both crate-private, and `Encryption::get_user_devices` only
+/// reads the local store. Bumping the device list goes through the ordinary public
+/// `/devices/{id}` endpoint and gets the same result via the spec's own machinery.
+async fn touch_device_list(client: &matrix_sdk::Client) -> Result<(), CoreError> {
+    use matrix_sdk::ruma::api::client::device::update_device;
+    let device_id = client.device_id().ok_or_else(|| fail("no device id"))?.to_owned();
+    let mut request = update_device::v3::Request::new(device_id);
+    // Same name it already has — the point is the version bump, not the value.
+    request.display_name = Some("Bread Chat".to_owned());
+    client.send(request).await.map_err(fail)?;
+    Ok(())
+}
+
+/// The Olm half of room-key recovery.
+///
+/// A to-device message we cannot decrypt means the channel itself is broken, not just the
+/// room key: either the sender's ratchet has diverged from ours, or (the case that forced a
+/// reinstall on 2026-08-16) they are encrypting to a stale identity key for us, which
+/// surfaces as `MissingCiphertext` / "Olm event doesn't contain a ciphertext for our key".
+///
+/// matrix-sdk auto-heals only ONE of those: `machine/mod.rs` calls `mark_device_as_wedged`
+/// solely for `OlmError::SessionWedged`, so a `MissingCiphertext` is reported as
+/// undecryptable and then nothing — no retry, no re-query, ever. That pair stays broken
+/// until someone reinstalls. Sending a fresh megolm key does NOT help, because it would
+/// travel down the same broken channel; the channel has to be rebuilt first.
+async fn heal_olm_channel(
+    client: &matrix_sdk::Client,
+    events: &[matrix_sdk::deserialized_responses::ProcessedToDeviceEvent],
+) {
+    use matrix_sdk::deserialized_responses::ProcessedToDeviceEvent as P;
+    if !events.iter().any(|e| matches!(e, P::UnableToDecrypt { .. })) {
+        return;
+    }
+    if !cooldown_elapsed("olm-heal", OLM_HEAL_COOLDOWN_MS, now_ms()) {
+        return;
+    }
+    match touch_device_list(client).await {
+        Ok(()) => tracing::info!(
+            target: TO_DEVICE_TARGET,
+            "olm HEAL: bumped our device list after an undecryptable to-device event — \
+             peers will re-query our keys and rebuild their Olm channel to us"
+        ),
+        Err(e) => {
+            tracing::warn!(target: TO_DEVICE_TARGET, "olm HEAL FAILED: {e}")
+        }
+    }
+}
+
+/// Scan one sync's to-device events for rekey requests and act on them.
+async fn handle_rekey_requests(
+    client: &matrix_sdk::Client,
+    events: &[matrix_sdk::deserialized_responses::ProcessedToDeviceEvent],
+) {
+    for ev in events {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(ev.as_raw().json().get()) else {
+            continue;
+        };
+        if v.get("type").and_then(|t| t.as_str()) != Some(REKEY_REQUEST_TYPE) {
+            continue;
+        }
+        let (Some(sender), Some(room_id)) = (
+            v.get("sender").and_then(|s| s.as_str()),
+            v.pointer("/content/room_id").and_then(|r| r.as_str()),
+        ) else {
+            continue;
+        };
+        honour_rekey_request(client, sender, room_id).await;
+    }
+}
+
+/// Automatic half: after building a timeline, ask the senders of anything we couldn't
+/// decrypt to re-share. Best-effort and silent — the user just sees messages start
+/// arriving again.
+///
+/// Throttled per (room, sender, **megolm session**) rather than per sender. That
+/// distinction matters: a request makes the sender DISCARD the session, so the messages
+/// already encrypted with it can never be recovered — asking a second time about the same
+/// session accomplishes nothing and costs everyone in the room a key rotation. Keying on
+/// the session means each broken session provokes exactly one request, and permanently
+/// unreadable history stops generating traffic once it has been asked about. A genuinely
+/// new breakage carries a new session id and is asked about immediately.
+async fn auto_request_rekey(
+    client: &matrix_sdk::Client,
+    room_id: &str,
+    items: &[serde_json::Value],
+    me: &str,
+) {
+    use matrix_sdk::ruma::UserId;
+    let mut pending: std::collections::BTreeSet<(String, String)> = Default::default();
+    for item in items {
+        if item.get("system").and_then(|s| s.as_str()) != Some("utd") {
+            continue;
+        }
+        let Some(sender) = item.get("sender").and_then(|s| s.as_str()) else { continue };
+        if sender.is_empty() || sender == me {
+            continue;
+        }
+        // No session id (a malformed event) ⇒ fall back to the sender alone, so we still
+        // ask once rather than not at all.
+        let session = item.get("utdSessionId").and_then(|s| s.as_str()).unwrap_or("");
+        pending.insert((sender.to_owned(), session.to_owned()));
+    }
+    let now = now_ms();
+    let targets: Vec<_> = pending
+        .into_iter()
+        .filter(|(sender, session)| {
+            cooldown_elapsed(
+                &format!("auto:{room_id}:{sender}:{session}"),
+                REKEY_AUTO_COOLDOWN_MS,
+                now,
+            )
+        })
+        .filter_map(|(sender, _)| UserId::parse(&sender).ok())
+        .collect::<std::collections::BTreeSet<_>>() // one request per sender per pass
+        .into_iter()
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    // Log a failure too: a silently-swallowed send made "no rekey line in the log"
+    // ambiguous between "nothing to ask" and "the ask never left the device".
+    if let Err(e) = send_rekey_request(client, room_id, &targets).await {
+        tracing::warn!(target: TO_DEVICE_TARGET, "rekey SEND FAILED room_id={room_id}: {e}");
+    }
+}
+
+/// Manual half: the chat-info "Fix missing messages" button. Asks every other member to
+/// re-share this room's key, ignoring the automatic cooldown. Returns {asked}.
+pub fn request_rekey(room_id: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    let me = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::RoomId;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let targets = other_members(&room, &me).await;
+        let asked = send_rekey_request(&client, &room_id, &targets).await?;
+        serde_json::to_string(&serde_json::json!({ "asked": asked })).map_err(fail)
+    })
 }
 
 /// The captured crypto log as {lines, log} for the Diagnostics report. Routed through
@@ -420,9 +802,11 @@ async fn emit_notify_for(
 ) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { return };
     let ty = v.get("type").and_then(|t| t.as_str());
-    // A message, or a chat-event announcement (notified as "X invited you to <event>").
+    // A message, a chat-event announcement (notified as "X invited you to <event>"), or a board
+    // announcement (notified as "X posted a board: <title>"). Board MESSAGES don't notify.
     let is_event = ty == Some(EVENT_TYPE);
-    if ty != Some("m.room.message") && !is_event {
+    let is_board = ty == Some(BOARD_TYPE);
+    if ty != Some("m.room.message") && !is_event && !is_board {
         return;
     }
     if v.pointer("/unsigned/redacted_because").is_some() {
@@ -480,6 +864,13 @@ async fn emit_notify_for(
         payload["event"] = serde_json::json!({ "name": name });
         payload["body"] = serde_json::json!(name);
     }
+    // Board announcement: carry the title so RN titles it by sender/group and bodies it
+    // "<sender> posted a board: <title>".
+    if is_board {
+        let title = v.pointer("/content/title").and_then(|t| t.as_str()).unwrap_or("");
+        payload["board"] = serde_json::json!({ "title": title });
+        payload["body"] = serde_json::json!(title);
+    }
     emit_event("notify", &payload.to_string());
 }
 
@@ -512,6 +903,17 @@ fn spawn_sync_loop(client: matrix_sdk::Client) {
                                 }
                                 if let Ok(response) = &res {
                                     last_sync_at().store(now_ms(), Ordering::SeqCst);
+                                    // Record every room key this sync delivered (and every
+                                    // to-device event we couldn't open) before anything else
+                                    // touches the response — the UTD discriminator.
+                                    log_to_device(&response.to_device);
+                                    // A peer can't decrypt us: drop that room's outbound
+                                    // session so our next message re-shares its key.
+                                    handle_rekey_requests(&client, &response.to_device).await;
+                                    // We can't decrypt a peer: the Olm channel itself is
+                                    // broken, so rebuild it (megolm rekeying alone would
+                                    // ride the same broken channel).
+                                    heal_olm_channel(&client, &response.to_device).await;
                                     let is_first = first.swap(false, Ordering::Relaxed);
                                     let state = if is_first { "PREPARED" } else { "SYNCING" };
                                     let me =
@@ -785,6 +1187,11 @@ const METEOR_PHOTO_TYPE: &str = "app.breadchat.meteor_photo";
 // A chat event announcement (name + start time). A timeline event so it renders as a bubble
 // and RSVPs ride on its m.reaction relations (keys "rsvp:going" | "rsvp:maybe" | "rsvp:declined").
 const EVENT_TYPE: &str = "app.breadchat.event";
+// A board announcement (title + optional description). A timeline event that renders as a board
+// card; everyone can add messages to it, which are BOARD_MESSAGE_TYPE events (below) carrying the
+// board's event id, aggregated under the card rather than shown as normal timeline messages.
+const BOARD_TYPE: &str = "app.breadchat.board";
+const BOARD_MESSAGE_TYPE: &str = "app.breadchat.board_message";
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -1173,8 +1580,8 @@ pub fn resume_session(
 /// to-device room keys and mutates the pickled Olm account (one-time-key generation/
 /// consumption) OUTSIDE the cross-process store lock — matrix-sdk only takes that lock on
 /// the send path, never around sync processing — so a sync racing the app's own sync loop
-/// forks the account and corrupts one-time keys (the `missing_megolm_session` bug; see
-/// diagnostics/HANDOFF.md). Sending needs none of it: encrypting uses OUR outbound session,
+/// forks the account and corrupts one-time keys (the `missing_megolm_session` bug).
+/// Sending needs none of it: encrypting uses OUR outbound session,
 /// and `preshare_room_key` (inside `room.send`) claims keys + shares under the proper lock.
 /// The only trade-off: a room created after the app last synced isn't in the store yet, so
 /// sharing into it fails — rare, and vastly better than corrupting the crypto store.
@@ -1356,7 +1763,7 @@ pub fn bootstrap_with_pin(pin: String, password: String) -> Result<String, CoreE
         // it (new_from_passphrase hardcodes it; from_bytes/create_event_content are
         // pub(crate)). We accept the SDK default (also what Element X ships) rather than fork
         // the SDK or hand-roll the KDF — the real mitigation for a low-entropy PIN is the
-        // closed-group, self-hosted threat model (see CRYPTO.md / SECURITY-OSS-AUDIT), not the
+        // closed-group, self-hosted threat model (see src/crypto/CRYPTO.md), not the
         // iteration count. The READ path (unlock_live → recover) reads the iteration count from
         // account data, so pre-migration 800k backups still unlock unchanged.
         client.encryption().recovery().enable().with_passphrase(&pin).await.map_err(fail)?;
@@ -1725,12 +2132,33 @@ fn system_item(v: &serde_json::Value, me: &str, is_dm: bool) -> Option<serde_jso
         }
         METEOR_TYPE => {
             let has_event = content.and_then(|c| c.get("eventId")).and_then(|e| e.as_str()).is_some();
+            let prev_has_event =
+                prev.and_then(|c| c.get("eventId")).and_then(|e| e.as_str()).is_some();
             let ts = content.and_then(|c| c.get("ts")).and_then(|t| t.as_i64()).unwrap_or(0);
             let prev_ts = prev.and_then(|c| c.get("ts")).and_then(|t| t.as_i64()).unwrap_or(0);
-            if !has_event || ts == prev_ts {
-                return None;
+            // Was the PREVIOUS meteor still active (unexpired) when this change landed? Only
+            // then is it a genuine replace/remove; superseding an already-expired pointer (e.g.
+            // posting a fresh meteor the next day) reads as a plain "posted", and clearing a
+            // stale one is silent.
+            let prev_expires =
+                prev.and_then(|c| c.get("expiresAt")).and_then(|e| e.as_i64()).unwrap_or(0);
+            if has_event {
+                if ts == prev_ts {
+                    return None; // no-change re-delivery
+                }
+                let replaced = prev_has_event && prev_expires > ts;
+                return Some(item(
+                    if replaced { "meteor-replaced" } else { "meteor" },
+                    String::new(),
+                    None,
+                ));
             }
-            Some(item("meteor", String::new(), None))
+            // Pointer blanked → a removal, worth a notice only if an active meteor was there.
+            let ev_ts = v.get("origin_server_ts").and_then(|t| t.as_i64()).unwrap_or(0);
+            if prev_has_event && prev_expires > ev_ts {
+                return Some(item("meteor-removed", String::new(), None));
+            }
+            None
         }
         "m.room.name" => {
             if content.and_then(|c| c.get(AUTO_NAME_FLAG)).and_then(|f| f.as_bool()) == Some(true) {
@@ -1820,6 +2248,9 @@ fn map_messages(
     let mut edits: HashMap<String, (String, i64)> = HashMap::new(); // target -> (new body, ts)
     // Event edits (m.replace on an app.breadchat.event): target -> (name, startsAt, ts).
     let mut event_edits: HashMap<String, (String, i64, i64)> = HashMap::new();
+    // Board messages (app.breadchat.board_message): boardId -> the messages posted under it.
+    // Rendered inside the board card, not as normal timeline bubbles.
+    let mut board_messages: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
     let mut redacts: HashMap<String, String> = HashMap::new(); // target -> redactor
     for (id, e) in extra {
         by_id.insert(id.as_str(), e);
@@ -1861,6 +2292,19 @@ fn map_messages(
                     .entry(key.to_owned())
                     .or_default()
                     .insert(sender.to_owned());
+            }
+        }
+        // A board message → collect it under its board (dropped from the normal timeline below).
+        if ty == Some(BOARD_MESSAGE_TYPE) && !self_redacted {
+            if let Some(board_id) = e.pointer("/content/boardId").and_then(|b| b.as_str()) {
+                let sender = e.get("sender").and_then(|s| s.as_str()).unwrap_or("");
+                board_messages.entry(board_id.to_owned()).or_default().push(serde_json::json!({
+                    "eventId": self_id.unwrap_or(""),
+                    "sender": sender,
+                    "mine": sender == me,
+                    "body": e.pointer("/content/body").and_then(|b| b.as_str()).unwrap_or(""),
+                    "ts": e.get("origin_server_ts").and_then(|t| t.as_i64()).unwrap_or(0),
+                }));
             }
         }
         // Edits (m.replace): keep the latest new_content per target. An event edit carries a
@@ -1959,6 +2403,39 @@ fn map_messages(
                     }
                 }
                 return Some(item);
+            }
+            // A board message is aggregated onto its board card above — never a timeline bubble.
+            if ty == Some(BOARD_MESSAGE_TYPE) {
+                return None;
+            }
+            // A board announcement → a board card (title + description + the messages posted
+            // under it). A redacted board becomes a "removed" notice, like an event.
+            if ty == Some(BOARD_TYPE) {
+                let sender = v.get("sender").and_then(|s| s.as_str()).unwrap_or("");
+                if let Some(redactor) = redacts.get(event_id_top) {
+                    return Some(serde_json::json!({
+                        "eventId": event_id_top, "sender": redactor, "mine": redactor == me,
+                        "ts": v.get("origin_server_ts").and_then(|t| t.as_i64()).unwrap_or(0),
+                        "body": "", "status": "sent", "system": "removed",
+                    }));
+                }
+                let content = v.get("content");
+                let title =
+                    content.and_then(|c| c.get("title")).and_then(|t| t.as_str()).unwrap_or("");
+                let description = content
+                    .and_then(|c| c.get("description"))
+                    .and_then(|d| d.as_str())
+                    .unwrap_or("");
+                let mut msgs = board_messages.get(event_id_top).cloned().unwrap_or_default();
+                msgs.sort_by(|a, b| a["ts"].as_i64().cmp(&b["ts"].as_i64())); // oldest first
+                return Some(serde_json::json!({
+                    "eventId": event_id_top, "sender": sender, "mine": sender == me,
+                    "ts": v.get("origin_server_ts").and_then(|t| t.as_i64()).unwrap_or(0),
+                    "body": title, "status": "sent",
+                    "board": {
+                        "title": title, "description": description, "messages": msgs,
+                    },
+                }));
             }
             // An RSVP (an rsvp:* reaction on an event) renders as a status notice, e.g.
             // "Alice is going to <event>". Only the live (non-redacted) going/declined ones —
@@ -2291,6 +2768,9 @@ pub fn open_timeline(room_id: String, limit: u32) -> Result<String, CoreError> {
             room_id.clone(),
             TimelineWin { events: events.clone(), back_token: back.clone() },
         );
+        // Opening a chat is exactly when a missing message is noticed — ask its sender to
+        // re-share (throttled per sender; see auto_request_rekey).
+        auto_request_rekey(&client, &room_id, &events, &me).await;
         let extra = fetch_reply_targets(&room, &events).await;
         window_result(mapped_with_readers(&room, &events, &extra, &me).await, back.is_some(), room_custom_state(&room).await)
     })
@@ -2410,6 +2890,9 @@ pub fn refresh_timeline(room_id: String, limit: u32) -> Result<String, CoreError
             .collect();
         let mut merged = new_events;
         merged.extend(events);
+        // A message that arrived while the chat was open and couldn't be read: ask its
+        // sender to re-share too (same per-sender throttle as the open path).
+        auto_request_rekey(&client, &room_id, &merged, &me).await;
         // Keep the existing back token; if we had no window yet, adopt this fetch's.
         let back = if was_empty { messages.end } else { token };
         windows().lock().unwrap().insert(
@@ -2636,6 +3119,133 @@ pub fn get_events(room_id: String) -> Result<String, CoreError> {
             }
         }
         serde_json::to_string(&serde_json::json!({ "events": events })).map_err(fail)
+    })
+}
+
+/// Post a board announcement (`app.breadchat.board`: title + optional description) into the
+/// timeline. It renders as a board card everyone can add messages to (add_board_message). A
+/// plain timeline event (any member can create one). Returns {eventId} — the board's event id,
+/// which board messages target.
+#[uniffi::export]
+pub fn create_board(
+    room_id: String,
+    title: String,
+    description: String,
+) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::RoomId;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let content = serde_json::json!({ "title": title, "description": description });
+        let resp = room.send_raw(BOARD_TYPE, content).await.map_err(fail)?;
+        emit_event("timeline-changed", &format!("{{\"roomId\":\"{}\"}}", rid.as_str()));
+        serde_json::to_string(&serde_json::json!({ "eventId": resp.response.event_id.to_string() }))
+            .map_err(fail)
+    })
+}
+
+/// Add a message to a board (`app.breadchat.board_message`: body + the board's event id). It
+/// renders under the board card, not as a normal timeline message. Returns {eventId}.
+#[uniffi::export]
+pub fn add_board_message(
+    room_id: String,
+    board_id: String,
+    body: String,
+) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::RoomId;
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let content = serde_json::json!({ "body": body, "boardId": board_id });
+        let resp = room.send_raw(BOARD_MESSAGE_TYPE, content).await.map_err(fail)?;
+        emit_event("timeline-changed", &format!("{{\"roomId\":\"{}\"}}", rid.as_str()));
+        serde_json::to_string(&serde_json::json!({ "eventId": resp.response.event_id.to_string() }))
+            .map_err(fail)
+    })
+}
+
+/// Enumerate a room's boards for the Boards menu. Scans recent timeline history for
+/// `app.breadchat.board` announcements + their `app.breadchat.board_message` messages, honouring
+/// redactions. Returns `{ boards: [{ eventId, title, description, creator, ts, messages: [{
+/// eventId, sender, body, ts }] }] }`, newest board first. The in-chat card (live window) stays
+/// the authoritative view; the menu is best-effort over the scanned window.
+#[uniffi::export]
+pub fn get_boards(room_id: String) -> Result<String, CoreError> {
+    use std::collections::{HashMap, HashSet};
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::{room::MessagesOptions, ruma::RoomId};
+        let rid = RoomId::parse(&room_id).map_err(fail)?;
+        let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
+        let mut opts = MessagesOptions::backward();
+        opts.limit = 200u32.into();
+        let msgs = room.messages(opts).await.map_err(fail)?;
+        let parsed: Vec<serde_json::Value> = msgs
+            .chunk
+            .iter()
+            .filter_map(|te| serde_json::from_str(te.raw().json().get()).ok())
+            .collect();
+
+        // Pass 1: which boards/messages were redacted.
+        let mut redacted: HashSet<String> = HashSet::new();
+        for v in &parsed {
+            if v.get("type").and_then(|t| t.as_str()) == Some("m.room.redaction") {
+                if let Some(t) = v
+                    .get("redacts")
+                    .and_then(|r| r.as_str())
+                    .or_else(|| v.pointer("/content/redacts").and_then(|r| r.as_str()))
+                {
+                    redacted.insert(t.to_owned());
+                }
+            }
+        }
+
+        // Pass 2: collect boards (newest first — the scan is backward) + their messages.
+        let mut boards: Vec<serde_json::Value> = Vec::new();
+        let mut by_board: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+        for v in &parsed {
+            let id = v.get("event_id").and_then(|e| e.as_str()).unwrap_or("");
+            match v.get("type").and_then(|t| t.as_str()) {
+                Some(t) if t == BOARD_TYPE => {
+                    if id.is_empty() || redacted.contains(id) {
+                        continue;
+                    }
+                    let c = v.get("content");
+                    boards.push(serde_json::json!({
+                        "eventId": id,
+                        "title": c.and_then(|c| c.get("title")).and_then(|t| t.as_str()).unwrap_or(""),
+                        "description": c.and_then(|c| c.get("description")).and_then(|d| d.as_str()).unwrap_or(""),
+                        "creator": v.get("sender").and_then(|s| s.as_str()).unwrap_or(""),
+                        "ts": v.get("origin_server_ts").and_then(|t| t.as_i64()).unwrap_or(0),
+                    }));
+                }
+                Some(t) if t == BOARD_MESSAGE_TYPE => {
+                    if redacted.contains(id) {
+                        continue;
+                    }
+                    if let Some(board_id) = v.pointer("/content/boardId").and_then(|b| b.as_str()) {
+                        let sender = v.get("sender").and_then(|s| s.as_str()).unwrap_or("");
+                        by_board.entry(board_id.to_owned()).or_default().push(serde_json::json!({
+                            "eventId": id,
+                            "sender": sender,
+                            "body": v.pointer("/content/body").and_then(|b| b.as_str()).unwrap_or(""),
+                            "ts": v.get("origin_server_ts").and_then(|t| t.as_i64()).unwrap_or(0),
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for b in &mut boards {
+            let id = b.get("eventId").and_then(|i| i.as_str()).unwrap_or("").to_owned();
+            let mut msgs = by_board.remove(&id).unwrap_or_default();
+            msgs.sort_by(|a, b| a["ts"].as_i64().cmp(&b["ts"].as_i64())); // oldest first
+            b["messages"] = serde_json::Value::Array(msgs);
+        }
+        serde_json::to_string(&serde_json::json!({ "boards": boards })).map_err(fail)
     })
 }
 
@@ -3017,15 +3627,21 @@ async fn ext_client(
     user_id: &str,
     device_id: &str,
     access_token: &str,
+    refresh_token: Option<&str>,
     store_path: &str,
 ) -> Result<matrix_sdk::Client, CoreError> {
     if let Some(c) = client_slot().lock().unwrap().clone() {
         return Ok(c);
     }
     let store_dir = native_session_dir(store_path);
-    let c =
-        build_client_in_dir(base_url, user_id, device_id, access_token, None, &store_dir, NATIVE_LOCK)
-            .await?;
+    // Thread the refresh token so `handle_refresh_tokens` (enabled in build_client_in_dir) can
+    // renew an access token that expired while the app was killed — otherwise a killed-app send
+    // dies with M_UNKNOWN_TOKEN once the short-lived token ages out (decrypt still works because
+    // it's a local, tokenless op, which is why the notification shows but the reply never sends).
+    let c = build_client_in_dir(
+        base_url, user_id, device_id, access_token, refresh_token, &store_dir, NATIVE_LOCK,
+    )
+    .await?;
     Ok(c)
 }
 
@@ -3045,11 +3661,14 @@ pub fn send_message_ext(
     store_path: String,
     room_id: String,
     body: String,
+    refresh_token: String,
 ) -> Result<String, CoreError> {
     runtime().block_on(async move {
         use matrix_sdk::ruma::RoomId;
-        let client =
-            ext_client(&base_url, &user_id, &device_id, &access_token, &store_path).await?;
+        let client = ext_client(
+            &base_url, &user_id, &device_id, &access_token, opt(&refresh_token), &store_path,
+        )
+        .await?;
         let rid = RoomId::parse(&room_id).map_err(fail)?;
         let room = client.get_room(&rid).ok_or_else(|| fail("room not found"))?;
         let content = serde_json::json!({ "msgtype": "m.text", "body": body });
@@ -3074,12 +3693,15 @@ pub fn set_room_muted_ext(
     store_path: String,
     room_id: String,
     muted: bool,
+    refresh_token: String,
 ) -> Result<String, CoreError> {
     runtime().block_on(async move {
         use matrix_sdk::notification_settings::RoomNotificationMode;
         use matrix_sdk::ruma::RoomId;
-        let client =
-            ext_client(&base_url, &user_id, &device_id, &access_token, &store_path).await?;
+        let client = ext_client(
+            &base_url, &user_id, &device_id, &access_token, opt(&refresh_token), &store_path,
+        )
+        .await?;
         // Push rules load from account data the app's own syncs already persisted to the
         // shared store — no sync here (see ext_client for why a transient client must not).
         let rid = RoomId::parse(&room_id).map_err(fail)?;
@@ -4479,14 +5101,22 @@ pub fn decrypt_event(
             ruma::{EventId, RoomId},
         };
 
-        // Open the SAME store the live app session writes to (native_session_dir +
-        // NATIVE_LOCK), so the room keys the app synced are visible here. Using
-        // build_restored_client's device-namespaced dir would open an empty store.
-        let store_dir = native_session_dir(&store_path);
-        let client = build_client_in_dir(
-            &base_url, &user_id, &device_id, &access_token, None, &store_dir, NATIVE_LOCK,
-        )
-        .await?;
+        // Resolve a client against the SAME store the live app session writes to, so the
+        // room keys the app synced are visible here (build_restored_client's
+        // device-namespaced dir would open an empty store).
+        //
+        // Crucially this REUSES the live client when one is loaded, rather than building a
+        // second one. On iOS that never happens — the NSE is its own process with an empty
+        // slot — but on ANDROID the notification task runs inside the app's own process, so
+        // whenever the app is alive (foreground or merely backgrounded, i.e. most pushes)
+        // building here would open the crypto store a second time in one process. That is
+        // the same hazard that kills the iOS share extension (see ext_restore) and the same
+        // two-OlmMachines-one-store shape behind the megolm key loss, and it left Android
+        // falling back to the generic "New message" for every push.
+        // No refresh token needed: decryption is a local, tokenless op (it never hits the
+        // network), so an expired access token doesn't matter here.
+        let client =
+            ext_client(&base_url, &user_id, &device_id, &access_token, None, &store_path).await?;
 
         // Deliberately NO sync here — not even `sync_once(timeout: 0)`. The NSE runs on
         // EVERY push, so a sync in this process raced the app's long-poll loop: matrix-sdk
@@ -4495,7 +5125,7 @@ pub fn decrypt_event(
         // generation/consumption) concurrently, last-writer-wins. That erased the private
         // halves of already-uploaded one-time keys — peers who claimed a poisoned key
         // could never deliver room keys to this device again (the directional, per-pair
-        // `missing_megolm_session` bug; see diagnostics/HANDOFF.md). It also stole
+        // `missing_megolm_session` bug). It also stole
         // to-device room keys onto a sync-token chain the app never replays (the server
         // deletes them on ack). Decrypt strictly from keys the app already persisted; if
         // the key isn't there yet the caller falls back to a generic "New message" —
@@ -4538,6 +5168,7 @@ pub fn decrypt_event(
         let was_encrypted = ev.encryption_info().is_some();
         let v: serde_json::Value = serde_json::from_str(ev.raw().json().get()).map_err(fail)?;
         let body = v.pointer("/content/body").and_then(|b| b.as_str());
+        let msgtype = v.pointer("/content/msgtype").and_then(|m| m.as_str());
         let is_message = v.get("type").and_then(|t| t.as_str()) == Some("m.room.message");
         // A Meteor is our custom ephemeral-photo event (sent into an encrypted room, so it
         // arrives here decrypted): notify with "… sent a Meteor" rather than a generic message.
@@ -4553,7 +5184,21 @@ pub fn decrypt_event(
         } else {
             ""
         };
-        let decrypted = (is_message && body.is_some()) || is_meteor || is_event;
+        // A board announcement (encrypted → arrives here decrypted): notify with
+        // "… posted a board: <title>". Board MESSAGES aren't fetched as the notified event.
+        let is_board =
+            v.get("type").and_then(|t| t.as_str()) == Some(BOARD_TYPE) && !is_replace;
+        let board_title = if is_board {
+            v.pointer("/content/title").and_then(|t| t.as_str()).unwrap_or("")
+        } else {
+            ""
+        };
+        // A message counts as decrypted when its plaintext type is m.room.message — a failed
+        // decrypt stays m.room.encrypted, so `is_message` alone is the signal. The old extra
+        // `body.is_some()` gate misfired on media: in this SDK m.image/video/audio/file carry
+        // their name in `filename`, not `body`, so a caption-less photo/gif/video/file had no
+        // `body` and fell back to the generic "New message".
+        let decrypted = is_message || is_meteor || is_event || is_board;
 
         // Summarise media as an emoji preview + resolve a friendly sender name (nickname
         // → display name → localpart), so the NSE notification never shows a raw MXID.
@@ -4562,13 +5207,28 @@ pub fn decrypt_event(
             "sent a Meteor".to_owned()
         } else if is_event {
             event_name.to_owned()
+        } else if is_board {
+            board_title.to_owned()
         } else {
-            match v.pointer("/content/msgtype").and_then(|m| m.as_str()) {
-                Some("m.image") => "📷 Photo".to_owned(),
+            match msgtype {
+                // Distinguish an animated GIF from a photo, matching the in-app preview.
+                Some("m.image") => {
+                    if v.pointer("/content/info/mimetype").and_then(|m| m.as_str()) == Some("image/gif") {
+                        "GIF".to_owned()
+                    } else {
+                        "📷 Photo".to_owned()
+                    }
+                }
                 Some("m.video") => "🎬 Video".to_owned(),
                 Some("m.audio") => "🎤 Voice message".to_owned(),
                 Some("m.file") => "📎 File".to_owned(),
-                _ => body.unwrap_or("").to_owned(),
+                // Plain text (incl. an emoji-only message). Fall back to a titled "New message"
+                // only if a message somehow has no body at all, so it still shows the sender/
+                // group rather than dropping to the fully generic notification.
+                _ => {
+                    let t = body.map(str::trim).unwrap_or("");
+                    if t.is_empty() { "New message".to_owned() } else { t.to_owned() }
+                }
             }
         };
         let sender_name =
@@ -4628,6 +5288,8 @@ pub fn decrypt_event(
             "isMeteor": is_meteor,
             "isEvent": is_event,
             "eventName": event_name,
+            "isBoard": is_board,
+            "boardTitle": board_title,
             "avatarPath": avatar_path,
             "body": preview,
             "reason": if decrypted {
@@ -4688,6 +5350,122 @@ mod tests {
         assert_eq!(buf.back().unwrap(), "keep");
     }
 
+    // The automatic rekey path must not spam: a second request for the same key inside the
+    // window is suppressed, distinct keys are independent, and the window eventually
+    // reopens (so a request lost in flight is retried).
+    #[test]
+    fn rekey_cooldown_throttles_per_key_and_reopens() {
+        let t0 = 1_000_000_000_000;
+        assert!(cooldown_elapsed("auto:!r:@a", REKEY_AUTO_COOLDOWN_MS, t0));
+        // Same key, immediately after → suppressed.
+        assert!(!cooldown_elapsed("auto:!r:@a", REKEY_AUTO_COOLDOWN_MS, t0 + 1));
+        // Still inside the window.
+        assert!(!cooldown_elapsed("auto:!r:@a", REKEY_AUTO_COOLDOWN_MS, t0 + REKEY_AUTO_COOLDOWN_MS - 1));
+        // A different sender in the same room is tracked separately.
+        assert!(cooldown_elapsed("auto:!r:@b", REKEY_AUTO_COOLDOWN_MS, t0 + 1));
+        // Past the window, the same key is allowed again.
+        assert!(cooldown_elapsed("auto:!r:@a", REKEY_AUTO_COOLDOWN_MS, t0 + REKEY_AUTO_COOLDOWN_MS));
+    }
+
+    // The throttle key must include the megolm session, not just the sender. Asking twice
+    // about one session is useless (the first request made the sender DISCARD it, so those
+    // messages are gone for good) and costs the whole room a key rotation — while a
+    // genuinely new breakage carries a new session id and must get through at once.
+    #[test]
+    fn rekey_throttle_is_per_session_not_per_sender() {
+        let t0 = 2_000_000_000_000;
+        let key = |session: &str| format!("auto:!room:@lachlan:{session}");
+        assert!(cooldown_elapsed(&key("sessionA"), REKEY_AUTO_COOLDOWN_MS, t0));
+        // Same sender, same dead session, later that day → still suppressed.
+        assert!(!cooldown_elapsed(&key("sessionA"), REKEY_AUTO_COOLDOWN_MS, t0 + 60 * 60 * 1000));
+        // Same sender, a NEW broken session → asked immediately.
+        assert!(cooldown_elapsed(&key("sessionB"), REKEY_AUTO_COOLDOWN_MS, t0 + 1));
+    }
+
+    // The Olm heal is expensive for everyone in your rooms (each peer re-runs /keys/query),
+    // so a burst of undecryptable to-device events must bump the device list ONCE, not once
+    // per event — while still allowing a genuinely later breakage to heal.
+    #[test]
+    fn olm_heal_is_rate_limited_to_one_bump_per_window() {
+        let t0 = 3_000_000_000_000;
+        assert!(cooldown_elapsed("olm-heal-test", OLM_HEAL_COOLDOWN_MS, t0));
+        assert!(!cooldown_elapsed("olm-heal-test", OLM_HEAL_COOLDOWN_MS, t0 + 1));
+        assert!(!cooldown_elapsed("olm-heal-test", OLM_HEAL_COOLDOWN_MS, t0 + OLM_HEAL_COOLDOWN_MS - 1));
+        assert!(cooldown_elapsed("olm-heal-test", OLM_HEAL_COOLDOWN_MS, t0 + OLM_HEAL_COOLDOWN_MS));
+    }
+
+    // The wire contract both halves of the protocol depend on. If the type string or the
+    // content shape drifts, senders silently stop honouring requests — the exact silent
+    // failure this feature exists to end.
+    #[test]
+    fn rekey_request_type_is_stable() {
+        assert_eq!(REKEY_REQUEST_TYPE, "chat.bread.rekey_request");
+    }
+
+    // A room key's arrival must be recorded with the room + session it unlocks (that
+    // pairing is what lets a delivery be matched to an undecryptable message) — and the
+    // session_key secret must NEVER appear in the line.
+    #[test]
+    fn to_device_line_records_room_key_ids_but_never_the_secret() {
+        use matrix_sdk::deserialized_responses::ProcessedToDeviceEvent as P;
+        let raw = matrix_sdk::ruma::serde::Raw::from_json_string(
+            serde_json::json!({
+                "type": "m.room_key",
+                "sender": "@lachlan:example.org",
+                "content": {
+                    "room_id": "!dm:example.org",
+                    "session_id": "sess-abc",
+                    "session_key": "SUPER_SECRET_KEY_MATERIAL",
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let line = to_device_line(&P::PlainText(raw)).expect("room key must be logged");
+        assert!(line.contains("room_id=!dm:example.org"), "{line}");
+        assert!(line.contains("session_id=sess-abc"), "{line}");
+        assert!(
+            !line.contains("SUPER_SECRET_KEY_MATERIAL"),
+            "session_key leaked into the crypto log: {line}"
+        );
+    }
+
+    // An arrived-but-unopenable to-device event is the "delivered, undecryptable"
+    // signal — it must always be logged, with its reason.
+    #[test]
+    fn to_device_line_always_reports_undecryptable_with_reason() {
+        use matrix_sdk::deserialized_responses::{
+            ProcessedToDeviceEvent as P, ToDeviceUnableToDecryptInfo, ToDeviceUnableToDecryptReason,
+        };
+        let raw = matrix_sdk::ruma::serde::Raw::from_json_string(
+            serde_json::json!({ "type": "m.room.encrypted", "sender": "@lachlan:example.org" })
+                .to_string(),
+        )
+        .unwrap();
+        let line = to_device_line(&P::UnableToDecrypt {
+            encrypted_event: raw,
+            utd_info: ToDeviceUnableToDecryptInfo {
+                reason: ToDeviceUnableToDecryptReason::DecryptionFailure,
+            },
+        })
+        .expect("a UTD to-device event must always be logged");
+        assert!(line.contains("UNABLE_TO_DECRYPT"), "{line}");
+        assert!(line.contains("DecryptionFailure"), "{line}");
+    }
+
+    // High-volume boring traffic (decrypted non-key events) must stay out of the ring,
+    // or it evicts the lines the report exists to carry.
+    #[test]
+    fn to_device_line_skips_routine_non_key_traffic() {
+        use matrix_sdk::deserialized_responses::ProcessedToDeviceEvent as P;
+        let raw = matrix_sdk::ruma::serde::Raw::from_json_string(
+            serde_json::json!({ "type": "m.key.verification.request", "sender": "@a:b" })
+                .to_string(),
+        )
+        .unwrap();
+        assert!(to_device_line(&P::PlainText(raw)).is_none());
+    }
+
     // End-to-end: a matrix_sdk_crypto-target event must land in the ring and surface
     // through get_crypto_log's JSON. (try_init may lose to a pre-installed subscriber
     // in exotic harnesses; in this test binary ours is the only one.)
@@ -4708,6 +5486,29 @@ mod tests {
         tracing::debug!(target: "some_noisy_crate", "noise-probe-9c1d");
         let out = get_crypto_log().unwrap();
         assert!(!out.contains("noise-probe-9c1d"));
+    }
+
+    // The two blind spots the first real capture exposed, guarded so they can't return:
+    // the power-levels ERROR spam must be dropped even though it outranks the default
+    // filter, and a full-length decrypt line must keep its trailing message.
+    #[test]
+    fn crypto_log_drops_power_level_noise_and_keeps_long_decrypt_messages() {
+        init_crypto_tracing();
+        tracing::error!(target: "matrix_sdk::room", "powerlevel-probe-4b2e push conditions");
+        assert!(!get_crypto_log().unwrap().contains("powerlevel-probe-4b2e"));
+
+        // A real decrypt_room_event line is ~380 chars of span fields BEFORE the message;
+        // the message must still survive the clip (the old 400-char cap ate it).
+        let fields = "x".repeat(700);
+        tracing::warn!(
+            target: "matrix_sdk_crypto",
+            "{fields} Failed to decrypt a room event: MissingRoomKey(tail-probe-1a9f)"
+        );
+        let out = get_crypto_log().unwrap();
+        assert!(
+            out.contains("tail-probe-1a9f"),
+            "the decrypt reason was truncated away again — the whole point of the log"
+        );
     }
 
     // An undecryptable incoming message must surface as a `utd` placeholder (so it's not

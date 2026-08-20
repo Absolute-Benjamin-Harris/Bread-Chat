@@ -43,6 +43,14 @@ export interface DecryptResult {
   roomId?: string;
   isEvent?: boolean; // a chat-event announcement → "<sender> invited you to <event>"
   eventName?: string;
+  isBoard?: boolean; // a board announcement → "<sender> posted a board: <title>"
+  boardTitle?: string;
+  // Why the core couldn't decrypt (set only when `decrypted` is false) — recorded in the
+  // push diagnostics trail so a generic notification's cause is visible.
+  reason?: string;
+  // Local file the core wrote for this room's notification image (sender's pic for a DM, the
+  // room's for a group). Drives the Android avatar notification; absent → app icon.
+  avatarPath?: string | null;
 }
 
 export interface PushNotification {
@@ -51,6 +59,10 @@ export interface PushNotification {
   mentioned: boolean;
   roomId?: string;
   roomName?: string;
+  // Carried through so the Android presenter can show the avatar; see avatarNotification.ts.
+  avatarPath?: string | null;
+  senderName?: string;
+  isGroup?: boolean;
 }
 
 // Build the notification title/body from a decrypt result, mirroring the iOS NSE
@@ -59,7 +71,13 @@ export interface PushNotification {
 // Anything not cleanly decrypted falls back to the generic "New message".
 export function notificationFromDecryptResult(res: DecryptResult): PushNotification {
   const body = (res.body ?? '').trim();
-  const base = { roomId: res.roomId, roomName: res.roomName };
+  const base = {
+    roomId: res.roomId,
+    roomName: res.roomName,
+    avatarPath: res.avatarPath,
+    senderName: (res.senderName && res.senderName.trim()) || res.sender || undefined,
+    isGroup: res.isDm !== true,
+  };
   if (!res.decrypted) {
     return { title: 'Bread Chat', body: 'New message', mentioned: false, ...base };
   }
@@ -70,6 +88,13 @@ export function notificationFromDecryptResult(res: DecryptResult): PushNotificat
     const roomName = res.roomName?.trim();
     const title = !res.isDm && roomName ? roomName : name;
     return { title, body: `${name} invited you to ${eventName}`, mentioned: false, ...base };
+  }
+  // A board announcement: titled by group name (group) / sender (DM), bodied "<sender> posted…".
+  if (res.isBoard) {
+    const boardTitle = (res.boardTitle ?? '').trim() || 'a board';
+    const roomName = res.roomName?.trim();
+    const title = !res.isDm && roomName ? roomName : name;
+    return { title, body: `${name} posted a board: ${boardTitle}`, mentioned: false, ...base };
   }
   if (!body) {
     return { title: 'Bread Chat', body: 'New message', mentioned: false, ...base };

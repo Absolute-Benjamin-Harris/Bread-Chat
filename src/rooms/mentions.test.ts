@@ -48,6 +48,42 @@ describe('buildMentionCandidates', () => {
     });
     expect(c.some((x) => x.kind === 'subgroup')).toBe(false);
   });
+
+  it('carries a member’s real name as an alias, deduped against the label', () => {
+    // Nickname is the label; the real name is an alias (so you can @ either).
+    const nick = (u: string) => ({ '@sarah:x': 'Sar' }[u] ?? nameForUser(u));
+    const real = (u: string) => [nameForUser(u)]; // 'Sarah' for sarah, 'Bob' for bob
+    const c = buildMentionCandidates({
+      members,
+      subgroups: [],
+      nameForUser: nick,
+      aliasesForUser: real,
+    });
+    // Sarah has a distinct nickname → real name kept as an alias.
+    expect(c.find((x) => x.key === '@sarah:x')).toMatchObject({ label: 'Sar', aliases: ['Sarah'] });
+    // Bob's label already IS his real name → no redundant alias.
+    expect(c.find((x) => x.key === '@bob:x')?.aliases).toBeUndefined();
+  });
+});
+
+describe('mentions by nickname OR real name', () => {
+  const nick = (u: string) => ({ '@sarah:x': 'Sar' }[u] ?? nameForUser(u));
+  const cands = buildMentionCandidates({
+    members,
+    subgroups,
+    nameForUser: nick,
+    aliasesForUser: (u) => [nameForUser(u)],
+  });
+
+  it('filters on either the nickname label or the real-name alias', () => {
+    expect(filterMentionCandidates(cands, 'sar').map((c) => c.label)).toContain('Sar'); // nickname
+    expect(filterMentionCandidates(cands, 'sarah').map((c) => c.label)).toContain('Sar'); // real name
+  });
+
+  it('extracts the same user whether @nickname or @realname is typed', () => {
+    expect(extractMentions('yo @Sar', cands)).toEqual({ user_ids: ['@sarah:x'], room: false });
+    expect(extractMentions('yo @Sarah', cands)).toEqual({ user_ids: ['@sarah:x'], room: false });
+  });
 });
 
 describe('activeMentionQuery', () => {

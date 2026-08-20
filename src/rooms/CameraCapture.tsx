@@ -266,6 +266,18 @@ export function CameraCapture({
     });
   const shutterGesture = circle || photoOnly ? tap : Gesture.Exclusive(hold, tap);
 
+  // Flip between the front and back lens — shared by the flip button and the preview
+  // double-tap.
+  const flipCamera = () => setFacing((f) => (f === 'front' ? 'back' : 'front'));
+  // Double-tap anywhere on the preview to flip the camera. Disabled mid-recording, matching
+  // the flip button (which is hidden then). runOnJS: it only calls setFacing.
+  const doubleTapFlip = Gesture.Tap()
+    .numberOfTaps(2)
+    .maxDuration(300)
+    .enabled(!recording)
+    .runOnJS(true)
+    .onEnd(() => flipCamera());
+
   const closeAll = () => {
     if (recordingRef.current) camRef.current?.stopRecording();
     if (recorded) FileSystem.deleteAsync(recorded.uri, { idempotent: true }).catch(() => {});
@@ -333,30 +345,38 @@ export function CameraCapture({
             {granted ? (
               circle ? (
                 // Reaction: full-bleed feed; the circular mask frames the cutout.
-                <CameraView
-                  ref={camRef}
-                  style={StyleSheet.absoluteFill}
-                  facing={facing}
-                  mirror={facing === 'front'}
-                  responsiveOrientationWhenOrientationLocked
-                />
+                // Double-tap the feed to flip the camera.
+                <GestureDetector gesture={doubleTapFlip}>
+                  <View style={StyleSheet.absoluteFill}>
+                    <CameraView
+                      ref={camRef}
+                      style={StyleSheet.absoluteFill}
+                      facing={facing}
+                      mirror={facing === 'front'}
+                      responsiveOrientationWhenOrientationLocked
+                    />
+                  </View>
+                </GestureDetector>
               ) : (
                 // Composer: box the feed to the chosen photo ratio (centred on black).
                 // The box stays this shape in app space in both orientations — turning
                 // the (portrait-locked) phone sideways makes this tall box read as a wide
                 // landscape frame, and the capture follows the physical orientation.
-                <View style={[styles.ratioWrap, { height: screenW * RATIO_MUL[ratio] }]}>
-                  <AnimatedCameraView
-                    ref={camRef}
-                    style={StyleSheet.absoluteFill}
-                    facing={facing}
-                    mirror={facing === 'front'}
-                    mode={recording ? 'video' : 'picture'}
-                    mute={!micPermission?.granted}
-                    animatedProps={zoomProps}
-                    responsiveOrientationWhenOrientationLocked
-                  />
-                </View>
+                // Double-tap the feed to flip the camera.
+                <GestureDetector gesture={doubleTapFlip}>
+                  <View style={[styles.ratioWrap, { height: screenW * RATIO_MUL[ratio] }]}>
+                    <AnimatedCameraView
+                      ref={camRef}
+                      style={StyleSheet.absoluteFill}
+                      facing={facing}
+                      mirror={facing === 'front'}
+                      mode={recording ? 'video' : 'picture'}
+                      mute={!micPermission?.granted}
+                      animatedProps={zoomProps}
+                      responsiveOrientationWhenOrientationLocked
+                    />
+                  </View>
+                </GestureDetector>
               )
             ) : (
               <View style={styles.permission}>
@@ -432,7 +452,7 @@ export function CameraCapture({
                 <View style={styles.controlSide}>
                   {!recording && (
                     <Pressable
-                      onPress={() => setFacing((f) => (f === 'front' ? 'back' : 'front'))}
+                      onPress={flipCamera}
                       style={styles.flip}
                       hitSlop={8}
                       accessibilityRole="button"

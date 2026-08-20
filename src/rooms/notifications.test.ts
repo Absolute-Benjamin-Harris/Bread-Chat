@@ -161,6 +161,22 @@ describe('notificationContent', () => {
     expect(c.body).toBe('Sam invited you to an event');
   });
 
+  it('titles a board by the group and bodies it "<sender> posted a board: <title>"', () => {
+    const c = notificationContent({ ...payload, board: { title: 'Travis’s Birthday' } });
+    expect(c.title).toBe('Family'); // group → room name
+    expect(c.body).toBe('Sam posted a board: Travis’s Birthday');
+    expect(c.sound).toBe(NOTIFICATION_SOUND);
+  });
+
+  it('titles a board in a DM by the sender, and falls back on an empty title', () => {
+    expect(
+      notificationContent({ ...payload, isDm: true, roomName: 'Sam', board: { title: 'Trip' } }),
+    ).toMatchObject({ title: 'Sam', body: 'Sam posted a board: Trip' });
+    expect(notificationContent({ ...payload, board: { title: '  ' } }).body).toBe(
+      'Sam posted a board: a board',
+    );
+  });
+
   it('titles a DM mention with just the sender', () => {
     const c = notificationContent({ ...payload, isDm: true, roomName: 'Sam', mentioned: true });
     expect(c.title).toBe('Sam mentioned you');

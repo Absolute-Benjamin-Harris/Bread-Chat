@@ -159,11 +159,13 @@ public class NativeMatrixModule: Module, NotificationDelegate {
         if isReply {
           _ = try sendMessageExt(
             baseUrl: session.baseUrl, userId: session.userId, deviceId: session.deviceId,
-            accessToken: session.accessToken, storePath: storePath, roomId: roomId, body: replyText)
+            accessToken: session.accessToken, storePath: storePath, roomId: roomId, body: replyText,
+            refreshToken: session.refreshToken)
         } else {
           _ = try setRoomMutedExt(
             baseUrl: session.baseUrl, userId: session.userId, deviceId: session.deviceId,
-            accessToken: session.accessToken, storePath: storePath, roomId: roomId, muted: true)
+            accessToken: session.accessToken, storePath: storePath, roomId: roomId, muted: true,
+            refreshToken: session.refreshToken)
           // Record the local expiry so RN lifts a timed mute on schedule + reflects it in-app.
           try? recordPendingMute(
             storePath: storePath, roomId: roomId, untilMs: Self.muteUntilMs(actionId))
@@ -178,6 +180,9 @@ public class NativeMatrixModule: Module, NotificationDelegate {
 
   private struct NSESession {
     let baseUrl: String, userId: String, deviceId: String, accessToken: String
+    // Persisted by persistSessionForNSE; empty when the server issues no refresh token. Needed
+    // so a killed-app Reply/Mute can refresh an access token that expired while the app was gone.
+    let refreshToken: String
   }
 
   private func loadNSESession(group: String) -> NSESession? {
@@ -187,7 +192,9 @@ public class NativeMatrixModule: Module, NotificationDelegate {
           let deviceId = s["deviceId"], let accessToken = s["accessToken"] else {
       return nil
     }
-    return NSESession(baseUrl: baseUrl, userId: userId, deviceId: deviceId, accessToken: accessToken)
+    return NSESession(
+      baseUrl: baseUrl, userId: userId, deviceId: deviceId, accessToken: accessToken,
+      refreshToken: s["refreshToken"] ?? "")
   }
 
   // "mute:1h" → now+1h, "mute:8h" → now+8h, anything else ("mute:always") → 0 (permanent).
@@ -482,6 +489,48 @@ public class NativeMatrixModule: Module, NotificationDelegate {
             promise.resolve("{\"ok\":true}")
           }
         }
+      case "readNsePushOutcomes":
+        // The push-decrypt breadcrumbs the NSE wrote to App-Group UserDefaults (it can't reach
+        // the app's private SecureStore trail). Returned as a JSON array for the Diagnostics
+        // report to merge with the Android/foreground trail. Empty array on any miss.
+        let arr = (UserDefaults(suiteName: "group.chat.bread.app")?
+          .array(forKey: "breadchat.push.outcomes.nse.v1") as? [[String: Any]]) ?? []
+        if let data = try? JSONSerialization.data(withJSONObject: arr),
+           let json = String(data: data, encoding: .utf8) {
+          promise.resolve(json)
+        } else {
+          promise.resolve("[]")
+        }
+      case "nativeSessionStoreExists":
+        // Does the native device's crypto/state store still exist on disk? The Keychain session
+        // survives an iOS app deletion but this App-Group container dir does NOT, so its absence
+        // (with a token still in the Keychain) is the fingerprint of a delete+reinstall. RN uses
+        // this to clear the stale token and drop to login. `native-login` mirrors the Rust
+        // `native_session_dir` (store path + "/native-login").
+        if let sp = self.nativeStorePath() {
+          let dir = (sp as NSString).appendingPathComponent("native-login")
+          let exists = FileManager.default.fileExists(atPath: dir)
+          promise.resolve(exists ? "true" : "false")
+        } else {
+          // No container ⇒ can't prove a reinstall; report `true` so RN keeps the user signed in.
+          promise.resolve("true")
+        }
+      case "clearSessionForNSE":
+        // Remove the NSE's shared-Keychain session copy (written by persistSessionForNSE) so a
+        // reinstall doesn't leave a live access token behind. Best-effort; deleting a missing
+        // item is fine. The store-encryption key is left alone — it's useless once the store dir
+        // it decrypts is gone, and a fresh login mints a new store anyway.
+        if let group = self.sharedAccessGroup() {
+          let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: Self.nseSessionAccount,
+            kSecAttrAccessGroup as String: group,
+          ]
+          SecItemDelete(q as CFDictionary)
+        }
+        // Also drop the legacy plaintext UserDefaults copy earlier builds may have left.
+        UserDefaults(suiteName: "group.chat.bread.app")?.removeObject(forKey: "session")
+        promise.resolve("{\"ok\":true}")
       default:
         // Every other method routes through the shared Rust dispatcher (rpc_call).
         // The ~90-handler table now lives in the core (dispatch.rs) so the Android/

@@ -97,6 +97,7 @@ class NotificationService: UNNotificationServiceExtension {
     let info = request.content.userInfo
     guard let roomId = info["room_id"] as? String,
           let eventId = info["event_id"] as? String else {
+      Self.recordOutcome(ids: false, decrypted: false, reason: "no room/event id in push")
       finish(body: "New message")
       return
     }
@@ -106,6 +107,7 @@ class NotificationService: UNNotificationServiceExtension {
           let session = Self.loadSession(group: group),
           let container = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: Self.appGroup) else {
+      Self.recordOutcome(ids: true, decrypted: false, reason: "NSE session/store unavailable")
       finish(body: "New message")
       return
     }
@@ -114,6 +116,7 @@ class NotificationService: UNNotificationServiceExtension {
     // Open the SAME encrypted store the app created: push the shared store key into the
     // Rust core before decrypting. Missing key ⇒ can't open the encrypted store.
     guard let storeKey = Self.storeKeyBase64(group: group) else {
+      Self.recordOutcome(ids: true, decrypted: false, reason: "no store key in NSE")
       finish(body: "New message")
       return
     }
@@ -126,10 +129,12 @@ class NotificationService: UNNotificationServiceExtension {
       )
       guard let data = json.data(using: .utf8),
             let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        Self.recordOutcome(ids: true, decrypted: false, reason: "decrypt result unparseable")
         finish(body: "New message")
         return
       }
       if (obj["decrypted"] as? Bool) == true, let body = obj["body"] as? String {
+        Self.recordOutcome(ids: true, decrypted: true)
         let name = (obj["senderName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
           ?? (obj["sender"] as? String) ?? "Bread Chat"
         let mentioned = (obj["mentioned"] as? Bool) == true
@@ -142,6 +147,8 @@ class NotificationService: UNNotificationServiceExtension {
         let isMeteor = (obj["isMeteor"] as? Bool) == true
         let isEvent = (obj["isEvent"] as? Bool) == true
         let eventName = (obj["eventName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? body
+        let isBoard = (obj["isBoard"] as? Bool) == true
+        let boardTitle = (obj["boardTitle"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "a board"
         if isEvent {
           // "<name> invited you to <event>" — group titled by chat name, DM by the sender.
           let inviteBody = "\(name) invited you to \(eventName)"
@@ -154,6 +161,22 @@ class NotificationService: UNNotificationServiceExtension {
           } else {
             finish(
               title: name, body: inviteBody,
+              avatarPath: avatarPath, senderId: senderId, senderName: name,
+              isDm: true, roomName: nil, roomId: roomId
+            )
+          }
+        } else if isBoard {
+          // "<name> posted a board: <title>" — group titled by chat name, DM by the sender.
+          let boardBody = "\(name) posted a board: \(boardTitle)"
+          if !isDm, let roomName {
+            finish(
+              title: roomName, body: boardBody,
+              avatarPath: avatarPath, senderId: senderId, senderName: name,
+              isDm: false, roomName: roomName, roomId: roomId
+            )
+          } else {
+            finish(
+              title: name, body: boardBody,
               avatarPath: avatarPath, senderId: senderId, senderName: name,
               isDm: true, roomName: nil, roomId: roomId
             )
@@ -197,19 +220,44 @@ class NotificationService: UNNotificationServiceExtension {
           )
         }
       } else {
+        // Content-free reason from the core (e.g. "room key missing") so the Diagnostics
+        // report can tell a decrypt failure apart from a formatting bug on the next repro.
+        let reason = (obj["reason"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "not decryptable"
+        Self.recordOutcome(ids: true, decrypted: false, reason: reason)
         finish(body: "New message")
       }
     } catch {
+      // Keep the reason content-free (the error text can name the room/event).
+      Self.recordOutcome(ids: true, decrypted: false, reason: "decrypt threw")
       finish(body: "New message")
     }
   }
 
   // iOS is about to cut us off — mark it so a slow decrypt is distinguishable.
   override func serviceExtensionTimeWillExpire() {
+    Self.recordOutcome(ids: true, decrypted: false, reason: "NSE timed out")
     if let contentHandler, let bestAttempt {
       bestAttempt.body = "New message"
       contentHandler(bestAttempt)
     }
+  }
+
+  // Append a metadata-only outcome (booleans + a content-free reason + timestamp) to a small
+  // ring in App-Group UserDefaults, so the app's Diagnostics report can show WHY a killed-app
+  // iOS push came through as the generic "New message" — the NSE runs in its own process, so
+  // it can't reach the app's private SecureStore trail (pushBackgroundTask.ts, Android only).
+  static let outcomesKey = "breadchat.push.outcomes.nse.v1"
+  static let outcomesLimit = 5
+  static func recordOutcome(ids: Bool, decrypted: Bool, reason: String? = nil) {
+    guard let defaults = UserDefaults(suiteName: appGroup) else { return }
+    var arr = (defaults.array(forKey: outcomesKey) as? [[String: Any]]) ?? []
+    var entry: [String: Any] = [
+      "at": Int(Date().timeIntervalSince1970 * 1000), "ids": ids, "decrypted": decrypted,
+    ]
+    if let reason, !reason.isEmpty { entry["reason"] = reason }
+    arr.append(entry)
+    if arr.count > outcomesLimit { arr = Array(arr.suffix(outcomesLimit)) }
+    defaults.set(arr, forKey: outcomesKey)
   }
 
   private struct Session {

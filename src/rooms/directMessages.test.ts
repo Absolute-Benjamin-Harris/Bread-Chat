@@ -190,6 +190,16 @@ describe('meteorNoticeText', () => {
     expect(meteorNoticeText(false, '@sam:s')).toBe('sam sent a Meteor ☄️');
     expect(meteorNoticeText(true, '@me:s')).toBe('You sent a Meteor ☄️');
   });
+
+  it('phrases a replace with the right possessive', () => {
+    expect(meteorNoticeText(false, '@sam:s', 'replaced')).toBe('sam replaced their Meteor ☄️');
+    expect(meteorNoticeText(true, '@me:s', 'replaced')).toBe('You replaced your Meteor ☄️');
+  });
+
+  it('phrases a removal with the right possessive', () => {
+    expect(meteorNoticeText(false, '@sam:s', 'removed')).toBe('sam removed their Meteor ☄️');
+    expect(meteorNoticeText(true, '@me:s', 'removed')).toBe('You removed your Meteor ☄️');
+  });
 });
 
 describe('rsvpNoticeText', () => {

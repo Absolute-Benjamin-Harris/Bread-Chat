@@ -50,7 +50,9 @@ import { SearchModal } from './SearchModal';
 import { MediaSection } from './MediaSection';
 import { SubgroupsModal } from './Subgroups';
 import { EventsModal } from './EventsModal';
+import { BoardsModal } from './BoardsModal';
 import { resyncRoomState } from './roomStateOverrides';
+import { requestRekey, rekeyResultMessage } from './rekey';
 import { RoomMember, useRoomMembers } from './useRoomMembers';
 import { useRoom } from './useRoom';
 import { useChatBackgroundImage } from './useChatBackgroundImage';
@@ -86,6 +88,10 @@ export function ChatDetailsScreen({ navigation, route }: Props) {
     editEvent,
     deleteEvent,
     getEvents,
+    createBoard,
+    addBoardMessage,
+    deleteBoard,
+    getBoards,
     toggleReaction,
     // Seed with the theme ChatScreen passed so the page opens on the right theme
     // instead of flashing the default until this screen's own load resolves.
@@ -139,6 +145,8 @@ export function ChatDetailsScreen({ navigation, route }: Props) {
   const [subgroupsOpen, setSubgroupsOpen] = useState(false);
   // The "Events" sheet: lists this chat's events + a create form; RSVP inside.
   const [eventsOpen, setEventsOpen] = useState(false);
+  // The "Boards" sheet: lists this chat's boards + a create form; leave messages inside.
+  const [boardsOpen, setBoardsOpen] = useState(false);
   // A photo shot with the round camera, awaiting the circular confirm before upload.
   const [groupShotUri, setGroupShotUri] = useState<string | null>(null);
   const [savingGroupShot, setSavingGroupShot] = useState(false);
@@ -271,6 +279,27 @@ export function ChatDetailsScreen({ navigation, route }: Props) {
     }
   };
 
+  // Ask the other members to re-share this room's key. Needed when a sender's client has
+  // recorded the key as already sent to us but we never got it — nothing in Matrix retries
+  // that on its own. The automatic half runs on chat open;
+  // this is the manual nudge for someone staring at a 🔒 placeholder.
+  const [rekeying, setRekeying] = useState(false);
+  const onRekey = async () => {
+    if (rekeying) return;
+    setRekeying(true);
+    try {
+      const asked = await requestRekey(writeBridge, roomId);
+      Alert.alert('Keys requested', rekeyResultMessage(asked));
+    } catch {
+      Alert.alert(
+        'Couldn’t reach the server',
+        'The key request didn’t send — try again in a moment.',
+      );
+    } finally {
+      setRekeying(false);
+    }
+  };
+
   // Leave the group: same confirm copy + `leaveRoom` RPC the room list uses (via
   // roomActionSpec), then return to the chats list since this room is now gone.
   const confirmLeave = () => {
@@ -389,6 +418,7 @@ export function ChatDetailsScreen({ navigation, route }: Props) {
           <ActionButton icon="droplet" label="Customise" accent={themeAccent} style={actionWidth} onPress={() => setCustomising(true)} />
           <ActionButton icon="search" label="Search" accent={themeAccent} style={actionWidth} onPress={() => setSearching(true)} />
           <ActionButton icon="calendar" label="Events" accent={themeAccent} style={actionWidth} onPress={() => setEventsOpen(true)} />
+          <ActionButton icon="clipboard" label="Boards" accent={themeAccent} style={actionWidth} onPress={() => setBoardsOpen(true)} />
           <ActionButton
             icon={muted ? 'bell-off' : 'bell'}
             label={muted ? 'Muted' : 'Mute'}
@@ -430,6 +460,20 @@ export function ChatDetailsScreen({ navigation, route }: Props) {
         />
         <Text variant="meta" color={colors.text.tertiary} style={styles.resyncHint}>
           Refresh names, group photo and nicknames if they’re missing or out of date.
+        </Text>
+
+        {/* Ask the other members to resend this chat's encryption keys. The app does this
+            by itself when it spots a message it can't read; this is the manual nudge. */}
+        <Button
+          title="Fix missing messages"
+          variant="secondary"
+          onPress={onRekey}
+          busy={rekeying}
+          style={styles.resyncBtn}
+          testID="fix-missing-messages"
+        />
+        <Text variant="meta" color={colors.text.tertiary} style={styles.resyncHint}>
+          Use this if messages show a 🔒 “waiting for this message” placeholder.
         </Text>
 
         {/* Leave works for any chat — a group or a 1:1 DM; the copy just adapts. */}
@@ -493,6 +537,17 @@ export function ChatDetailsScreen({ navigation, route }: Props) {
         onRsvp={(eventId, keys) =>
           keys.forEach((k) => void toggleReaction(eventId, k).catch(() => {}))
         }
+      />
+
+      <BoardsModal
+        visible={boardsOpen}
+        onClose={() => setBoardsOpen(false)}
+        accent={themeAccent}
+        nameFor={(userId) => displayNameWithNickname(nicknames[userId], userId)}
+        createBoard={createBoard}
+        addBoardMessage={addBoardMessage}
+        deleteBoard={deleteBoard}
+        getBoards={getBoards}
       />
 
       <NicknamesModal

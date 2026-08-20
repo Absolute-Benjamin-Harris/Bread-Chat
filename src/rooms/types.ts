@@ -80,6 +80,8 @@ export interface Message {
     | 'theme'
     | 'background'
     | 'meteor'
+    | 'meteor-replaced'
+    | 'meteor-removed'
     | 'subgroup-created'
     | 'subgroup-joined'
     | 'removed'
@@ -150,4 +152,21 @@ export interface Message {
   // event bubble (name + start time + RSVP). RSVPs are this message's `reactions` (keys
   // `rsvp:going` | `rsvp:maybe` | `rsvp:declined`); see src/rooms/events.ts.
   event?: { name: string; startsAt: number };
+  // Set for a board announcement (app.breadchat.board): rendered as a board card (title +
+  // description + the messages posted under it). `messages` are aggregated board_message events;
+  // see src/rooms/boards.ts.
+  board?: {
+    title: string;
+    description: string;
+    messages: BoardMessage[];
+  };
+}
+
+/** One message posted under a board (an app.breadchat.board_message event). */
+export interface BoardMessage {
+  eventId: string;
+  sender: string;
+  mine: boolean;
+  body: string;
+  ts: number;
 }

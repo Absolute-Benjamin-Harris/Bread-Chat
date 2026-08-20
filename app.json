@@ -10,7 +10,7 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "chat.bread.app",
-      "buildNumber": "36",
+      "buildNumber": "41",
       "entitlements": {
         "aps-environment": "production",
         "com.apple.developer.usernotifications.communication": true,
@@ -63,7 +63,7 @@
           ]
         }
       ],
-      "versionCode": 3
+      "versionCode": 5
     },
     "web": {
       "favicon": "./assets/favicon.png"
@@ -71,6 +71,7 @@
     "plugins": [
       "@bacons/apple-targets",
       "./plugins/withNativeMatrixCorePod",
+      "./plugins/withExtensionBuildNumber",
       "expo-secure-store",
       [
         "expo-media-library",

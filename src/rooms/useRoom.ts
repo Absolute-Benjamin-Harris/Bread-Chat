@@ -5,6 +5,7 @@ import { canLoadOlder } from './scrollback';
 import { Subgroup, parseSubgroups } from './subgroupModel';
 import { Mentions } from './mentions';
 import { EventWire } from './events';
+import { BoardWire, parseBoards } from './boards';
 import { useRoomStateOverride } from './roomStateOverrides';
 
 type WindowResult = {
@@ -223,6 +224,41 @@ export function useRoom(
     return res?.events ?? [];
   }, [readBridge, roomId]);
 
+  // Post a board (title + optional description) into the chat — renders as a board card
+  // everyone can add messages to. Returns the board's event id.
+  const createBoard = useCallback(
+    async (title: string, description: string) => {
+      return await readBridge.call<{ eventId: string }>('createBoard', {
+        roomId,
+        title,
+        description,
+      });
+    },
+    [readBridge, roomId],
+  );
+
+  // Add a message onto a board (shown under the card, not as a normal timeline message).
+  const addBoardMessage = useCallback(
+    async (boardId: string, body: string) => {
+      await readBridge.call('addBoardMessage', { roomId, boardId, body });
+    },
+    [readBridge, roomId],
+  );
+
+  // Delete a board (redacts the announcement — it becomes a "removed" notice + drops off the menu).
+  const deleteBoard = useCallback(
+    async (eventId: string) => {
+      await readBridge.call('deleteBoard', { roomId, eventId });
+    },
+    [readBridge, roomId],
+  );
+
+  // Enumerate the room's boards (for the Boards menu), each with the messages posted under it.
+  const getBoards = useCallback(async () => {
+    const res = await readBridge.call<{ boards: BoardWire[] }>('getBoards', { roomId });
+    return parseBoards(res);
+  }, [readBridge, roomId]);
+
   // Edit a previously-sent message (m.replace). The host echoes the edit locally so
   // the new text + "edited" label appear immediately.
   const edit = useCallback(
@@ -375,6 +411,10 @@ export function useRoom(
     editEvent,
     deleteEvent,
     getEvents,
+    createBoard,
+    addBoardMessage,
+    deleteBoard,
+    getBoards,
     edit,
     resend,
     bump,

@@ -37,13 +37,33 @@ describe('extractPushIds', () => {
 
 describe('notificationFromDecryptResult', () => {
   it('falls back to a generic notification when not decrypted', () => {
-    expect(notificationFromDecryptResult({ decrypted: false, roomId: '!r' })).toEqual({
+    expect(notificationFromDecryptResult({ decrypted: false, roomId: '!r' })).toMatchObject({
       title: 'Bread Chat',
       body: 'New message',
       mentioned: false,
       roomId: '!r',
       roomName: undefined,
     });
+  });
+
+  it('carries the avatar, sender and group flag through for the Android presenter', () => {
+    const out = notificationFromDecryptResult({
+      decrypted: true,
+      body: 'hi',
+      senderName: 'Lachlan',
+      isDm: true,
+      roomId: '!r',
+      avatarPath: '/data/notif-avatars/r.img',
+    });
+    expect(out.avatarPath).toBe('/data/notif-avatars/r.img');
+    expect(out.senderName).toBe('Lachlan');
+    expect(out.isGroup).toBe(false); // a DM is not a group conversation
+  });
+
+  it('marks a non-DM as a group conversation', () => {
+    expect(notificationFromDecryptResult({ decrypted: true, body: 'x', isDm: false }).isGroup).toBe(
+      true,
+    );
   });
 
   it('falls back when decrypted but the body is empty', () => {
@@ -75,6 +95,19 @@ describe('notificationFromDecryptResult', () => {
     expect(
       notificationFromDecryptResult({ decrypted: true, isDm: true, senderName: 'Sam', isEvent: true, eventName: '', body: '' }).body,
     ).toBe('Sam invited you to an event');
+  });
+
+  it('a board is titled by group/sender and bodied "<sender> posted a board: <title>"', () => {
+    expect(
+      notificationFromDecryptResult({ decrypted: true, isDm: false, roomName: 'Team', senderName: 'Sam', isBoard: true, boardTitle: 'Travis’s Birthday', body: 'Travis’s Birthday' }),
+    ).toMatchObject({ title: 'Team', body: 'Sam posted a board: Travis’s Birthday' });
+    expect(
+      notificationFromDecryptResult({ decrypted: true, isDm: true, senderName: 'Sam', isBoard: true, boardTitle: 'Trip', body: 'Trip' }),
+    ).toMatchObject({ title: 'Sam', body: 'Sam posted a board: Trip' });
+    // No title → falls back gracefully (doesn't become "New message").
+    expect(
+      notificationFromDecryptResult({ decrypted: true, isDm: true, senderName: 'Sam', isBoard: true, boardTitle: '', body: '' }).body,
+    ).toBe('Sam posted a board: a board');
   });
 
   it('a mention keeps its "X mentioned you" title and mentioned flag', () => {

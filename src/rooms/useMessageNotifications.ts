@@ -29,7 +29,8 @@ import {
 import { loadRoomStateOverrides } from './roomStateOverrides';
 import { MuteMap } from './mute';
 import { gatewayUrlForPlatform, pusherForToken } from './pushkey';
-import { registerPushBackgroundTask } from './pushBackgroundTask';
+import { recordPusherStatus, registerPushBackgroundTask } from './pushBackgroundTask';
+import { withRetry } from './pusherRetry';
 
 // Android delivers sound/importance via a channel (Android 8+), not the payload.
 const ANDROID_CHANNEL_ID = 'messages';
@@ -185,23 +186,38 @@ export function useMessageNotifications(bridge: MatrixBridge, activeRoomId: stri
       // this native device (whose crypto decrypts the woken event); pushkey stays the
       // raw token — native applies any transport-specific encoding.
       if (PUSH_GATEWAY_URL || PUSH_GATEWAY_URL_ANDROID) {
-        try {
+        // Retried, not fire-and-forget: both calls below hit the network at app start, and
+        // a single slow start used to leave the device with NO pusher — the homeserver
+        // then never pushes to it and the user gets silence for the whole session. The
+        // outcome is recorded either way so Diagnostics can say whether this device is
+        // even registered for push.
+        const result = await withRetry(async () => {
           const token = await Notifications.getDevicePushTokenAsync();
           const reg = token ? pusherForToken(token.type, String(token.data)) : null;
-          const gatewayUrl = reg
-            ? gatewayUrlForPlatform(reg.platform, PUSH_GATEWAY_URL, PUSH_GATEWAY_URL_ANDROID)
-            : undefined;
-          if (!cancelled && reg && gatewayUrl) {
-            await bridge.call('setPushGateway', {
-              pushkey: reg.pushkey,
-              appId: reg.appId,
-              url: gatewayUrl,
-              sound: NOTIFICATION_SOUND,
-              platform: reg.platform,
-            });
-          }
-        } catch {
-          /* best-effort; local notifications still work without a pusher */
+          if (!reg) throw new Error('no device push token');
+          const gatewayUrl = gatewayUrlForPlatform(
+            reg.platform,
+            PUSH_GATEWAY_URL,
+            PUSH_GATEWAY_URL_ANDROID,
+          );
+          if (!gatewayUrl) throw new Error('no gateway url for platform');
+          if (cancelled) return false;
+          await bridge.call('setPushGateway', {
+            pushkey: reg.pushkey,
+            appId: reg.appId,
+            url: gatewayUrl,
+            sound: NOTIFICATION_SOUND,
+            platform: reg.platform,
+          });
+          return true;
+        });
+        if (!cancelled) {
+          await recordPusherStatus({
+            at: Date.now(),
+            ok: result.ok,
+            attempts: result.attempts,
+            reason: result.reason,
+          });
         }
       }
     })();

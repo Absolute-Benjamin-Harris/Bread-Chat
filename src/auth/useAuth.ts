@@ -7,12 +7,13 @@ import {
   restoreStoredSession,
   SessionStore,
 } from './authActions';
-import { Session } from './session';
+import { Session, clearSession } from './session';
 import {
   clearNativeSession,
   loadNativeSession,
   saveNativeSession,
 } from '../bridge/nativeSession';
+import { clearStaleReinstallSession } from './reinstallReset';
 
 export type AuthState =
   | { status: 'loading' }
@@ -38,10 +39,26 @@ export function useAuth(bridge: MatrixBridge) {
 
   useEffect(() => {
     let cancelled = false;
-    restoreStoredSession(bridge, store).then((session) => {
-      if (cancelled) return;
-      setState(session ? { status: 'signedIn', session } : { status: 'signedOut' });
-    });
+    // First, drop any session left behind by an iOS delete+reinstall (Keychain survives app
+    // deletion; the App-Group crypto store does not). If one is cleared, we're signed out and
+    // must NOT try to restore it.
+    clearStaleReinstallSession({
+      loadSession: loadNativeSession,
+      // Default to `true` (store present) if the probe fails, so an unknown/rejected call keeps
+      // the user signed in rather than wrongly wiping a valid session.
+      storeExists: () => bridge.call<boolean>('nativeSessionStoreExists').catch(() => true),
+      clearAll: async () => {
+        await clearNativeSession();
+        await clearSession(); // legacy WebView-era token, if any
+        // Purge the NSE's shared-Keychain copy too (best-effort; iOS-only, no-op elsewhere).
+        await bridge.call('clearSessionForNSE').catch(() => {});
+      },
+    })
+      .then((cleared) => (cleared ? null : restoreStoredSession(bridge, store)))
+      .then((session) => {
+        if (cancelled) return;
+        setState(session ? { status: 'signedIn', session } : { status: 'signedOut' });
+      });
     return () => {
       cancelled = true;
     };

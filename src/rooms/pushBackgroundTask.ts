@@ -1,6 +1,8 @@
 import * as Notifications from 'expo-notifications';
+import * as SecureStore from 'expo-secure-store';
 import * as TaskManager from 'expo-task-manager';
 import { Platform } from 'react-native';
+import { PushOutcome, PusherStatus, appendOutcome, parseOutcomes } from './pushDiagnostics';
 import { nativeBridge } from '../bridge/nativeMatrix';
 import { loadNativeSession } from '../bridge/nativeSession';
 import { MENTION_SOUND, NOTIFICATION_SOUND } from './notifications';
@@ -11,6 +13,7 @@ import {
   notificationFromDecryptResult,
 } from './pushNotify';
 import { MESSAGE_CATEGORY, parseTaskAction } from './notificationActions';
+import { presentWithAvatar } from './avatarNotification';
 import { muteUntil } from './mute';
 
 // Android's equivalent of the iOS Notification Service Extension. expo-notifications invokes
@@ -42,10 +45,25 @@ TaskManager.defineTask(PUSH_BACKGROUND_TASK, async ({ data, error }) => {
     if (Platform.OS === 'android') await ensureChannels();
     let note = notificationFromDecryptResult({ decrypted: false });
     const { roomId, eventId } = extractPushIds(data);
+    let decryptedOk = false;
+    let reason: string | undefined;
     if (roomId) {
-      const decrypted = await decryptForNotification(roomId, eventId);
-      if (decrypted) note = notificationFromDecryptResult({ ...decrypted, roomId });
+      try {
+        const decrypted = await decryptForNotification(roomId, eventId);
+        if (decrypted) {
+          note = notificationFromDecryptResult({ ...decrypted, roomId });
+          decryptedOk = decrypted.decrypted === true;
+          if (!decryptedOk) reason = decrypted.reason ?? 'core returned undecrypted';
+        } else {
+          reason = 'no stored session';
+        }
+      } catch (e) {
+        reason = shortReason(e);
+      }
     }
+    // Breadcrumb for the Diagnostics report: which stage did this push reach? Recorded
+    // before presenting so a crash in presentation still leaves the trail.
+    await recordPushOutcome({ at: Date.now(), ids: !!roomId, decrypted: decryptedOk, reason });
     await present(note, eventId);
   } catch {
     try {
@@ -55,6 +73,12 @@ TaskManager.defineTask(PUSH_BACKGROUND_TASK, async ({ data, error }) => {
     }
   }
 });
+
+/** A compact, content-free failure label for the diagnostics trail. */
+function shortReason(e: unknown): string {
+  const text = e instanceof Error ? e.message : String(e);
+  return text.replace(/\s+/g, ' ').trim().slice(0, 80) || 'unknown error';
+}
 
 // Send a reply / apply a mute from a killed-app notification action, headlessly. Uses the
 // *_ext core fns (they resolve-or-build a client) with the persisted session + shared store
@@ -84,6 +108,9 @@ async function handleActionResponse(action: Action): Promise<void> {
     userId: session.userId,
     deviceId: session.deviceId,
     accessToken: session.accessToken,
+    // Lets the killed-app send refresh a token that expired while the app was gone (empty when
+    // the server issued none). Without it the send dies with M_UNKNOWN_TOKEN and nothing appears.
+    refreshToken: session.refreshToken ?? '',
     storePath: path,
   };
   if (action.kind === 'reply') {
@@ -115,6 +142,21 @@ async function decryptForNotification(
 }
 
 async function present(note: PushNotification, eventId?: string): Promise<void> {
+  // Android only: post natively so the sender's avatar replaces the app icon. Falls through
+  // to the expo notification below whenever that isn't possible (no avatar file, permission
+  // denied, older core) — see avatarNotification.ts.
+  if (Platform.OS === 'android' && note.roomId) {
+    const shown = await presentWithAvatar(nativeBridge(), {
+      roomId: note.roomId,
+      title: note.title,
+      body: note.body,
+      senderName: note.senderName,
+      avatarPath: note.avatarPath,
+      isGroup: note.isGroup,
+      mentioned: note.mentioned,
+    });
+    if (shown) return;
+  }
   await Notifications.scheduleNotificationAsync({
     identifier: eventId,
     content: {
@@ -150,6 +192,61 @@ async function ensureChannels(): Promise<void> {
     importance: Notifications.AndroidImportance.HIGH,
     sound: MENTION_SOUND,
   });
+}
+
+// Persist one push outcome for the Diagnostics report. SecureStore (not React state) because
+// this runs in a headless process that may never mount the app. Best-effort: a diagnostic
+// must never be the reason a notification fails to show.
+export const PUSH_OUTCOMES_KEY = 'breadchat.push.outcomes.v1';
+
+async function recordPushOutcome(entry: PushOutcome): Promise<void> {
+  try {
+    const existing = parseOutcomes(await SecureStore.getItemAsync(PUSH_OUTCOMES_KEY));
+    await SecureStore.setItemAsync(
+      PUSH_OUTCOMES_KEY,
+      JSON.stringify(appendOutcome(existing, entry)),
+      { keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK },
+    );
+  } catch {
+    /* diagnostics are never worth failing a notification over */
+  }
+}
+
+/** Read the trail for the Diagnostics report. */
+export async function loadPushOutcomes(): Promise<PushOutcome[]> {
+  try {
+    return parseOutcomes(await SecureStore.getItemAsync(PUSH_OUTCOMES_KEY));
+  } catch {
+    return [];
+  }
+}
+
+// Whether this device ever registered a pusher with the homeserver. Stored alongside the
+// push trail so the report can tell "push never arrived" apart from "we never asked the
+// server to send one" — they look identical otherwise.
+export const PUSHER_STATUS_KEY = 'breadchat.pusher.status.v1';
+
+export async function recordPusherStatus(status: PusherStatus): Promise<void> {
+  try {
+    await SecureStore.setItemAsync(PUSHER_STATUS_KEY, JSON.stringify(status), {
+      keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK,
+    });
+  } catch {
+    /* diagnostics only */
+  }
+}
+
+export async function loadPusherStatus(): Promise<PusherStatus | null> {
+  try {
+    const raw = await SecureStore.getItemAsync(PUSHER_STATUS_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw);
+    return p && typeof p.at === 'number' && typeof p.ok === 'boolean'
+      ? { at: p.at, ok: p.ok, attempts: typeof p.attempts === 'number' ? p.attempts : 1, reason: p.reason }
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 // Register the task with expo-notifications so incoming pushes invoke it. Safe to call on

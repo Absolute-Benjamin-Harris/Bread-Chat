@@ -21,6 +21,14 @@ export interface MentionCandidate {
   userIds: string[]; // targets — user → [userId], subgroup → members, everyone → []
   room?: boolean; // everyone → true (the @room highlight)
   avatarUrl?: string | null; // for a user candidate, their profile-pic mxc (popup face)
+  // Extra names this candidate also answers to — matched, extracted, and bolded like the
+  // label, but never shown. A nicknamed member's real name goes here, so you can @ either.
+  aliases?: string[];
+}
+
+/** Every name a candidate answers to: its display label plus any aliases. */
+function candidateNames(c: MentionCandidate): string[] {
+  return c.aliases && c.aliases.length ? [c.label, ...c.aliases] : [c.label];
 }
 
 export interface Mentions {
@@ -39,9 +47,12 @@ export function buildMentionCandidates(args: {
   members: RoomMember[];
   subgroups: Subgroup[];
   nameForUser: (userId: string) => string;
+  // Extra names a member also answers to (their real name when a nickname is the label), so
+  // you can @ either. Deduped against the label; empty/absent → the label is the only name.
+  aliasesForUser?: (userId: string) => string[];
   includeEveryone?: boolean;
 }): MentionCandidate[] {
-  const { members, subgroups, nameForUser, includeEveryone = true } = args;
+  const { members, subgroups, nameForUser, aliasesForUser, includeEveryone = true } = args;
   const out: MentionCandidate[] = [];
   if (includeEveryone) {
     out.push({ key: 'everyone', label: EVERYONE_LABEL, kind: 'everyone', userIds: [], room: true });
@@ -53,13 +64,24 @@ export function buildMentionCandidates(args: {
   }
   const users = members
     .filter((m) => !m.isSelf)
-    .map((m) => ({
-      key: m.userId,
-      label: nameForUser(m.userId),
-      kind: 'user' as const,
-      userIds: [m.userId],
-      avatarUrl: m.avatarUrl,
-    }))
+    .map((m) => {
+      const label = nameForUser(m.userId);
+      const aliases = [
+        ...new Set(
+          (aliasesForUser?.(m.userId) ?? [])
+            .map((a) => a.trim())
+            .filter((a) => a && a.toLowerCase() !== label.toLowerCase()),
+        ),
+      ];
+      return {
+        key: m.userId,
+        label,
+        kind: 'user' as const,
+        userIds: [m.userId],
+        avatarUrl: m.avatarUrl,
+        ...(aliases.length ? { aliases } : {}),
+      };
+    })
     .sort((a, b) => a.label.localeCompare(b.label));
   return [...out, ...users];
 }
@@ -103,10 +125,15 @@ export function filterMentionCandidates(
   query: string,
 ): MentionCandidate[] {
   const q = query.trim().toLowerCase();
-  const matches = candidates.filter((c) => labelMatches(c.label, q));
+  // A candidate matches if ANY of its names (label or an alias/real name) matches the query.
+  const matches = candidates.filter((c) => candidateNames(c).some((n) => labelMatches(n, q)));
   if (!q) return matches;
   return matches
-    .map((c, i) => ({ c, i, prefix: c.label.toLowerCase().startsWith(q) ? 0 : 1 }))
+    .map((c, i) => ({
+      c,
+      i,
+      prefix: candidateNames(c).some((n) => n.toLowerCase().startsWith(q)) ? 0 : 1,
+    }))
     .sort((a, b) => a.prefix - b.prefix || a.i - b.i)
     .map((x) => x.c);
 }
@@ -146,10 +173,13 @@ function mentionTokenRegExp(label: string, flags = ''): RegExp {
 export function extractMentions(text: string, candidates: MentionCandidate[]): Mentions {
   const userIds = new Set<string>();
   let room = false;
-  // Longer labels first so "Sarah Smith" is preferred over "Sarah" when both exist.
-  const ordered = [...candidates].sort((a, b) => b.label.length - a.label.length);
+  const longestName = (c: MentionCandidate) =>
+    candidateNames(c).reduce((max, n) => Math.max(max, n.length), 0);
+  // Longest name first so "Sarah Smith" is preferred over "Sarah" when both exist.
+  const ordered = [...candidates].sort((a, b) => longestName(b) - longestName(a));
   for (const c of ordered) {
-    if (!mentionTokenRegExp(c.label).test(text)) continue;
+    // A candidate is mentioned if its label OR any alias (real name) appears as an @-token.
+    if (!candidateNames(c).some((n) => mentionTokenRegExp(n).test(text))) continue;
     if (c.room) room = true;
     for (const u of c.userIds) userIds.add(u);
   }

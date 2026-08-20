@@ -32,6 +32,7 @@ export interface NotifyPayload {
   mentioned?: boolean; // I'm intentionally @-mentioned (directly or via @room / a sub-group)
   avatarUrl?: string | null; // sender's (DM) / room's (group) avatar mxc, for the notification icon
   event?: { name: string }; // set when this is a chat-event announcement (an invite)
+  board?: { title: string }; // set when this is a board announcement ("X posted a board: <title>")
 }
 
 /** App foreground state, mirroring react-native's AppStateStatus values we care about. */
@@ -97,6 +98,17 @@ export function notificationContent(p: NotifyPayload): {
     return {
       title,
       body: `${p.senderName} invited you to ${name}`,
+      sound: NOTIFICATION_SOUND,
+      data: { roomId: p.roomId, roomName: p.roomName, mentioned: false },
+    };
+  }
+  // A board announcement: titled by sender (DM) / group name, bodied "<sender> posted a board: …".
+  if (p.board) {
+    const boardTitle = p.board.title.trim() || 'a board';
+    const title = p.isDm ? p.senderName : p.roomName || p.senderName;
+    return {
+      title,
+      body: `${p.senderName} posted a board: ${boardTitle}`,
       sound: NOTIFICATION_SOUND,
       data: { roomId: p.roomId, roomName: p.roomName, mentioned: false },
     };

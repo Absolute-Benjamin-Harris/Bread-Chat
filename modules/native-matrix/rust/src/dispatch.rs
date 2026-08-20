@@ -120,6 +120,9 @@ pub fn rpc_call(method: String, params_json: String) -> Result<String, CoreError
         // the Diagnostics report) + a reset for a clean capture window before a repro.
         "getCryptoLog" => crate::get_crypto_log(),
         "clearCryptoLog" => crate::clear_crypto_log(),
+        // "Fix missing messages": ask this room's other members to re-share its key
+        // (the automatic path fires on its own when a chat opens with UTDs).
+        "requestRekey" => crate::request_rekey(req(&p, "roomId", m)?),
         "nativeLogin" => crate::native_login(
             req(&p, "baseUrl", m)?,
             req(&p, "username", m)?,
@@ -369,6 +372,21 @@ pub fn rpc_call(method: String, params_json: String) -> Result<String, CoreError
         // drops it). Reuses remove_message.
         "deleteEvent" => crate::remove_message(req(&p, "roomId", m)?, req(&p, "eventId", m)?),
         "getEvents" => crate::get_events(req(&p, "roomId", m)?),
+        // Boards: a title+description announcement (createBoard) that members add messages to
+        // (addBoardMessage → board_message events aggregated under the card). getBoards enumerates
+        // them for the menu; deleteBoard redacts the announcement (reuses remove_message).
+        "createBoard" => crate::create_board(
+            req(&p, "roomId", m)?,
+            req(&p, "title", m)?,
+            opt(&p, "description").unwrap_or_default(),
+        ),
+        "addBoardMessage" => crate::add_board_message(
+            req(&p, "roomId", m)?,
+            req(&p, "boardId", m)?,
+            req(&p, "body", m)?,
+        ),
+        "deleteBoard" => crate::remove_message(req(&p, "roomId", m)?, req(&p, "eventId", m)?),
+        "getBoards" => crate::get_boards(req(&p, "roomId", m)?),
         "refreshRoom" => crate::refresh_room(req(&p, "roomId", m)?),
         "drainPendingMutes" => crate::drain_pending_mutes(req(&p, "storePath", m)?),
 
@@ -384,6 +402,9 @@ pub fn rpc_call(method: String, params_json: String) -> Result<String, CoreError
             req(&p, "storePath", m)?,
             req(&p, "roomId", m)?,
             req(&p, "body", m)?,
+            // Optional: lets the transient client refresh a short-lived access token that
+            // expired while the app was killed. Empty when the session has none.
+            opt(&p, "refreshToken").unwrap_or_default(),
         ),
         "setRoomMutedExt" => crate::set_room_muted_ext(
             req(&p, "baseUrl", m)?,
@@ -393,6 +414,7 @@ pub fn rpc_call(method: String, params_json: String) -> Result<String, CoreError
             req(&p, "storePath", m)?,
             req(&p, "roomId", m)?,
             req_bool(&p, "muted", m)?,
+            opt(&p, "refreshToken").unwrap_or_default(),
         ),
         "recordPendingMute" => crate::record_pending_mute(
             req(&p, "storePath", m)?,

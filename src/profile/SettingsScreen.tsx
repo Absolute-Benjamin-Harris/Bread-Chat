@@ -23,6 +23,13 @@ import {
   formatCryptoLogSection,
   formatDebugReport,
 } from './debugReport';
+import { loadPushOutcomes, loadPusherStatus } from '../rooms/pushBackgroundTask';
+import {
+  formatPushSection,
+  parseOutcomes,
+  PushOutcome,
+  PUSH_OUTCOME_LIMIT,
+} from '../rooms/pushDiagnostics';
 
 type Props = NativeStackScreenProps<AppStackParamList, 'Settings'>;
 
@@ -61,6 +68,9 @@ export function SettingsScreen({ navigation }: Props) {
   const [loading, setLoading] = useState(false);
   const [report, setReport] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  // Crypto-log capture window (clear the ring → reproduce → run diagnostics).
+  const [capturing, setCapturing] = useState(false);
+  const [captureStarted, setCaptureStarted] = useState(false);
 
   // "Log out other sessions" — password-gated cleanup of this account's device sprawl.
   const [showPw, setShowPw] = useState(false);
@@ -105,11 +115,42 @@ export function SettingsScreen({ navigation }: Props) {
       } catch {
         /* section omitted */
       }
-      setReport(formatDebugReport(info, conn, Date.now()) + cryptoSection);
+      // Which stage the last few background pushes reached — the difference between a
+      // gateway/payload problem and an on-device decrypt problem. Merge the Android/foreground
+      // trail (SecureStore) with the iOS NSE's trail (App-Group UserDefaults, read natively):
+      // the NSE runs in its own process and can't write the app's private SecureStore.
+      let nseOutcomes: PushOutcome[] = [];
+      try {
+        const raw = await bridge.call<unknown>('readNsePushOutcomes');
+        nseOutcomes = parseOutcomes(typeof raw === 'string' ? raw : JSON.stringify(raw));
+      } catch {
+        /* iOS-only RPC; absent on Android / older native builds */
+      }
+      const outcomes = [...(await loadPushOutcomes()), ...nseOutcomes]
+        .sort((a, b) => a.at - b.at)
+        .slice(-PUSH_OUTCOME_LIMIT);
+      const pushSection = formatPushSection(outcomes, Date.now(), await loadPusherStatus());
+      setReport(formatDebugReport(info, conn, Date.now()) + pushSection + cryptoSection);
     } catch (e) {
       setReport(`Couldn't gather diagnostics:\n${String(e)}`);
     } finally {
       setLoading(false);
+    }
+  };
+
+  // Empty the native crypto-log ring so the next report covers ONLY what happens from
+  // here on. Without this the interesting moment can sit outside the captured window:
+  // tap this, reproduce the missing message, then run diagnostics.
+  const startCryptoCapture = async () => {
+    if (capturing) return;
+    setCapturing(true);
+    try {
+      await bridge.call('clearCryptoLog');
+      setCaptureStarted(true);
+    } catch {
+      /* older core without the RPC — the report just carries the un-cleared ring */
+    } finally {
+      setCapturing(false);
     }
   };
 
@@ -171,6 +212,30 @@ export function SettingsScreen({ navigation }: Props) {
           <View style={styles.divider} />
           <TouchableOpacity
             style={styles.row}
+            onPress={startCryptoCapture}
+            disabled={capturing}
+            activeOpacity={0.7}
+            accessibilityRole="button"
+            accessibilityLabel="Start crypto capture"
+            testID="settings-start-capture"
+          >
+            <Icon name="refresh-cw" size={20} color={colors.text.secondary} />
+            <Text variant="body" style={styles.rowLabel}>
+              {captureStarted ? 'Capture started — reproduce, then run diagnostics' : 'Start crypto capture'}
+            </Text>
+            {capturing ? (
+              <ActivityIndicator color={colors.text.tertiary} />
+            ) : (
+              <Icon
+                name={captureStarted ? 'check' : 'chevron-right'}
+                size={18}
+                color={colors.text.tertiary}
+              />
+            )}
+          </TouchableOpacity>
+          <View style={styles.divider} />
+          <TouchableOpacity
+            style={styles.row}
             onPress={() => {
               setPwResult(null);
               setShowPw(true);
@@ -188,8 +253,9 @@ export function SettingsScreen({ navigation }: Props) {
         </Surface>
         <Text variant="meta" color={colors.text.tertiary} style={styles.hint}>
           Diagnostics gathers connection + encryption health you can copy and send to us —
-          no message content or passwords. "Log out other sessions" removes your old devices
-          (keeping this one), which helps fix missing messages.
+          no message content or passwords. To chase a missing message: tap "Start crypto
+          capture", have the other person send it, then run diagnostics. "Log out other
+          sessions" removes your old devices (keeping this one).
         </Text>
       </View>
 

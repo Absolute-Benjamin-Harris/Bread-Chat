@@ -211,6 +211,17 @@ class NativeMatrixModule : Module() {
       parseShareIntent(intent)?.let { json ->
         sendEvent("onEvent", mapOf("name" to "share-intent", "dataJson" to json))
       }
+      // Tapping an avatar notification (posted by MessageNotifications, which owns its own
+      // content intent) resumes this singleTask activity with the room id attached.
+      intent?.getStringExtra(MessageNotifications.EXTRA_ROOM_ID)?.let { roomId ->
+        sendEvent(
+          "onEvent",
+          mapOf(
+            "name" to "notification-tap",
+            "dataJson" to JSONObject().put("roomId", roomId).toString(),
+          ),
+        )
+      }
     }
 
     AsyncFunction("call") { method: String, paramsJson: String, promise: Promise ->
@@ -250,9 +261,38 @@ class NativeMatrixModule : Module() {
           p.getString("deviceId"), p.getString("accessToken"),
           p.optString("refreshToken", ""), storePath()
         )
+        // Mirror the session where NotificationActionReceiver can reach it: replying from a
+        // notification may happen with the app dead, so it cannot go through JS/SecureStore.
+        appContext.reactContext?.let {
+          MessageNotifications.saveSession(
+            it, p.getString("baseUrl"), p.getString("userId"),
+            p.getString("deviceId"), p.getString("accessToken")
+          )
+        }
         "{\"ok\":true}"
       }
-      "logout" -> nativeLogout(storePath())
+      // Post a notification carrying the sender's avatar (expo-notifications cannot: it has no
+      // per-notification large icon and never uses MessagingStyle). Returns {"presented":bool}
+      // so the JS caller falls back to the ordinary expo notification when this can't run.
+      "presentMessageNotification" -> {
+        val presented = appContext.reactContext?.let {
+          MessageNotifications.present(
+            it,
+            p.getString("roomId"),
+            p.optString("title", "Bread Chat"),
+            p.optString("body", ""),
+            p.optString("senderName", ""),
+            p.optString("avatarPath", null),
+            p.optBoolean("isGroup", false),
+            p.optBoolean("mentioned", false)
+          )
+        } ?: false
+        JSONObject().put("presented", presented).toString()
+      }
+      "logout" -> {
+        appContext.reactContext?.let { MessageNotifications.clearSession(it) }
+        nativeLogout(storePath())
+      }
 
       // iOS-only (Notification Service Extension). Android's push worker is in-process, so
       // there's nothing to persist for a separate process — accept and no-op.

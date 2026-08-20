@@ -250,9 +250,20 @@ export function quickReactionNoticeText(mine: boolean, senderUserId: string, emo
   return `${who} set the quick reaction to ${emoji}`;
 }
 
-/** Timeline notice text for a meteor upload, e.g. "Sam sent a Meteor ☄️". */
-export function meteorNoticeText(mine: boolean, senderUserId: string): string {
+/**
+ * Timeline notice text for a meteor change: "Sam sent a Meteor ☄️" (posted), "Sam replaced
+ * their Meteor ☄️", or "Sam removed their Meteor ☄️". Defaults to 'sent' so existing callers
+ * are unchanged.
+ */
+export function meteorNoticeText(
+  mine: boolean,
+  senderUserId: string,
+  kind: 'sent' | 'replaced' | 'removed' = 'sent',
+): string {
   const who = mine ? 'You' : displayNameForUser({ userId: senderUserId, displayName: null });
+  const poss = mine ? 'your' : 'their';
+  if (kind === 'replaced') return `${who} replaced ${poss} Meteor ☄️`;
+  if (kind === 'removed') return `${who} removed ${poss} Meteor ☄️`;
   return `${who} sent a Meteor ☄️`;
 }
 

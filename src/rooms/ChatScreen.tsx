@@ -57,6 +57,7 @@ import {
 } from '../theme';
 import { Message, Reaction, ReplyPreview } from './types';
 import { EventCard } from './EventCard';
+import { BoardCard } from './BoardCard';
 import { FileBubble } from './FileBubble';
 import {
   confirmEcho,
@@ -237,6 +238,8 @@ export function ChatScreen({ navigation, route }: Props) {
     cancel,
     remove,
     toggleReaction,
+    addBoardMessage,
+    deleteBoard,
     openAt,
     loadOlder,
     loadNewer,
@@ -318,11 +321,26 @@ export function ChatScreen({ navigation, route }: Props) {
   // mentions in the message bubbles. Only groups mention — a DM has just the two of you.
   const isGroup = !isDm;
   const mentionCandidates = useMemo(
-    () => (isGroup ? buildMentionCandidates({ members, subgroups, nameForUser: nameFor }) : []),
+    () =>
+      isGroup
+        ? buildMentionCandidates({
+            members,
+            subgroups,
+            nameForUser: nameFor,
+            // A nicknamed member also answers to their real name: the label is the nickname
+            // (shown in the popup), the alias is the real name (still matchable + bold), so
+            // you can @ either. `displayNameWithNickname(undefined, …)` is the real name.
+            aliasesForUser: (id) => [displayNameWithNickname(undefined, id)],
+          })
+        : [],
     // nameFor closes over nicknames, so re-derive when those change.
     [isGroup, members, subgroups, nicknames], // eslint-disable-line react-hooks/exhaustive-deps
   );
-  const mentionLabels = useMemo(() => mentionCandidates.map((c) => c.label), [mentionCandidates]);
+  // Every name a mention can be typed as (labels + aliases) — drives bolding mentions in bubbles.
+  const mentionLabels = useMemo(
+    () => mentionCandidates.flatMap((c) => [c.label, ...(c.aliases ?? [])]),
+    [mentionCandidates],
+  );
 
   // The header meteor icon lights up (chat colour) when someone ELSE has a viewable
   // meteor for me to see; it's grey when there's nothing new to view.
@@ -475,12 +493,12 @@ export function ChatScreen({ navigation, route }: Props) {
         const d = await imageDims(uri);
         const echoId = addImageEcho(uri, d.width, d.height);
         try {
-          await sendPhotoFromUri({ uri, filename: `camera-${Date.now()}.jpg` });
+          const res = await sendPhotoFromUri({ uri, filename: `camera-${Date.now()}.jpg` });
+          confirmImageEcho(echoId, res?.eventId);
           scrollToBottom();
         } catch (e) {
-          Alert.alert('Could not send photo', String(e));
-        } finally {
           removeImageEcho(echoId);
+          Alert.alert('Could not send photo', String(e));
         }
       })();
     } else {
@@ -808,7 +826,13 @@ export function ChatScreen({ navigation, route }: Props) {
   // upload) so the image appears instantly with a progress overlay; drop it when the send
   // resolves (the real event arrives via sync). previewUri displays directly (expo-image
   // handles file://, content://, ph://); width/height set the aspect up front.
-  const addImageEcho = (previewUri: string, width: number, height: number, batchId?: string) => {
+  const addImageEcho = (
+    previewUri: string,
+    width: number,
+    height: number,
+    batchId?: string,
+    mimetype = 'image/jpeg',
+  ) => {
     const echoId = `pending:${Date.now()}:${Math.random().toString(36).slice(2)}`;
     const echo: Message = {
       eventId: echoId,
@@ -817,7 +841,7 @@ export function ChatScreen({ navigation, route }: Props) {
       ts: Date.now(),
       mine: true,
       status: 'sending',
-      image: { width, height, mimetype: 'image/jpeg', batchId },
+      image: { width, height, mimetype, batchId },
       pendingUri: previewUri,
     };
     setPending((p) => [...p, echo]);
@@ -825,6 +849,14 @@ export function ChatScreen({ navigation, route }: Props) {
   };
   const removeImageEcho = (echoId: string) =>
     setPending((p) => p.filter((m) => m.eventId !== echoId));
+  // Send resolved: retag the echo with the real event id and mark it 'sent' (keeping its local
+  // preview) so it stays put until the confirmed event syncs in — `reconcilePending` then drops
+  // it. Removing the echo the instant the bridge resolves instead left the image blank for the
+  // sync round-trip (very visible on a slow link). Falls back to a plain remove if no id came back.
+  const confirmImageEcho = (echoId: string, realEventId?: string) =>
+    setPending((cur) =>
+      realEventId ? confirmEcho(cur, echoId, realEventId) : removeEcho(cur, echoId),
+    );
 
   const sendPhotoFromUri = async ({
     uri,
@@ -839,7 +871,7 @@ export function ChatScreen({ navigation, route }: Props) {
     // reply indicator only once the send succeeds so a failure leaves it for a retry.
     const replyTarget = replyingTo;
     const out = await renderPhotoJpeg(uri, MAX_PHOTO_EDGE);
-    await sendBridge.call(
+    const res = await sendBridge.call<{ eventId?: string }>(
       'sendImage',
       {
         roomId,
@@ -854,6 +886,7 @@ export function ChatScreen({ navigation, route }: Props) {
       60000,
     );
     if (replyTarget) setReplyingTo(null);
+    return res;
   };
 
   // Send a GIF byte-for-byte as `image/gif`. Running it through renderPhotoJpeg (like a
@@ -874,7 +907,7 @@ export function ChatScreen({ navigation, route }: Props) {
   }) => {
     const replyTarget = replyingTo;
     const base64 = await FileSystem.readAsStringAsync(uri, { encoding: 'base64' });
-    await sendBridge.call(
+    const res = await sendBridge.call<{ eventId?: string }>(
       'sendImage',
       {
         roomId,
@@ -889,29 +922,36 @@ export function ChatScreen({ navigation, route }: Props) {
       60000,
     );
     if (replyTarget) setReplyingTo(null);
+    return res;
   };
 
   // Downscale + JPEG-compress one picked (library) photo, then send it as an m.image.
   const sendPhotoAsset = async (asset: MediaLibrary.Asset, batchId: string | undefined) => {
+    const isGif = isGifFilename(asset.filename);
     // Instant preview from the asset itself (uri + known dims) — before the copy + upload.
-    const echoId = addImageEcho(asset.uri, asset.width, asset.height, batchId);
+    const echoId = addImageEcho(
+      asset.uri,
+      asset.width,
+      asset.height,
+      batchId,
+      isGif ? 'image/gif' : 'image/jpeg',
+    );
     try {
       const src = await resolveAssetUri(asset);
-      if (isGifFilename(asset.filename)) {
-        await sendGifFromUri({
-          uri: src,
-          width: asset.width,
-          height: asset.height,
-          filename: asset.filename ?? 'image.gif',
-          batchId,
-        });
-      } else {
-        await sendPhotoFromUri({ uri: src, filename: asset.filename ?? 'photo.jpg', batchId });
-      }
+      const res = isGif
+        ? await sendGifFromUri({
+            uri: src,
+            width: asset.width,
+            height: asset.height,
+            filename: asset.filename ?? 'image.gif',
+            batchId,
+          })
+        : await sendPhotoFromUri({ uri: src, filename: asset.filename ?? 'photo.jpg', batchId });
+      // Keep the local preview up until the confirmed event syncs in (no blank gap).
+      confirmImageEcho(echoId, res?.eventId);
     } catch (e) {
-      Alert.alert('Could not send photo', String(e));
-    } finally {
       removeImageEcho(echoId);
+      Alert.alert('Could not send photo', String(e));
     }
   };
 
@@ -1110,12 +1150,17 @@ export function ChatScreen({ navigation, route }: Props) {
     // sends. Clear the indicator optimistically and restore it if the send fails.
     const replyTarget = replyingTo;
     setReplyingTo(null);
+    // Optimistic echo: show the GIF instantly (expo-image renders the remote preview rendition
+    // directly) while it downloads + uploads, so it appears the moment you pick it rather than
+    // after the round-trip. previewUrl is the small, fast GIPHY rendition; dims match the send one.
+    const echoId = addImageEcho(gif.previewUrl, gif.sendWidth, gif.sendHeight, undefined, 'image/gif');
+    scrollToBottom();
     const tmp = `${FileSystem.cacheDirectory}gif-${Date.now()}.gif`;
     try {
       const dl = await FileSystem.downloadAsync(gif.sendUrl, tmp);
       if (dl.status !== 200) throw new Error(`Download failed (${dl.status})`);
       const base64 = await FileSystem.readAsStringAsync(tmp, { encoding: 'base64' });
-      await sendBridge.call(
+      const res = await sendBridge.call<{ eventId?: string }>(
         'sendImage',
         {
           roomId,
@@ -1128,12 +1173,27 @@ export function ChatScreen({ navigation, route }: Props) {
         },
         60000,
       );
+      confirmImageEcho(echoId, res?.eventId);
     } catch (e) {
+      removeImageEcho(echoId);
       Alert.alert('Could not send GIF', String(e));
       if (replyTarget) setReplyingTo(replyTarget); // restore so it can be retried
     } finally {
       FileSystem.deleteAsync(tmp, { idempotent: true }).catch(() => {});
     }
+  };
+
+  // Delete my own board from its in-chat card: confirm, then redact the announcement (it
+  // becomes a "removed" notice and drops off the Boards menu).
+  const confirmDeleteBoard = (boardId: string) => {
+    Alert.alert('Delete board', 'Delete this board? This can’t be undone.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: () => void deleteBoard(boardId).catch(() => {}),
+      },
+    ]);
   };
 
   // Group consecutive messages from the same person: name floats once above the
@@ -1473,6 +1533,10 @@ export function ChatScreen({ navigation, route }: Props) {
                     onRsvp={(eventId, keys) =>
                       keys.forEach((k) => void toggleReaction(eventId, k).catch(() => {}))
                     }
+                    onAddBoardMessage={(boardId, body) =>
+                      void addBoardMessage(boardId, body).catch(() => {})
+                    }
+                    onDeleteBoard={confirmDeleteBoard}
                   />
                 )}
                 {/* Time header marking the message that starts a new conversation.
@@ -2040,6 +2104,10 @@ function SystemNotice({ message }: { message: Message }) {
         ? quickReactionNoticeText(message.mine, message.sender, message.body)
         : message.system === 'meteor'
         ? meteorNoticeText(message.mine, message.sender)
+        : message.system === 'meteor-replaced'
+        ? meteorNoticeText(message.mine, message.sender, 'replaced')
+        : message.system === 'meteor-removed'
+        ? meteorNoticeText(message.mine, message.sender, 'removed')
         : message.system === 'rsvp'
         ? rsvpNoticeText(message.mine, message.sender, message.rsvp ?? 'going', message.body)
         : message.system === 'subgroup-created'
@@ -2451,6 +2519,8 @@ export function Bubble({
   memberIds = [],
   me = '',
   onRsvp,
+  onAddBoardMessage,
+  onDeleteBoard,
 }: {
   message: Message;
   roomId: string;
@@ -2501,6 +2571,10 @@ export function Bubble({
   memberIds?: string[];
   me?: string;
   onRsvp?: (eventId: string, keys: string[]) => void;
+  // For a board bubble: post a message onto it (shown under the card).
+  onAddBoardMessage?: (boardId: string, body: string) => void;
+  // For my own board bubble: delete it (redacts the announcement).
+  onDeleteBoard?: (boardId: string) => void;
 }) {
   const sender = nameFor(message.sender ?? '');
   const theirs = !message.mine;
@@ -2694,6 +2768,25 @@ export function Bubble({
     );
   }
 
+  // A board announcement renders as its own full-width card (title + description + the messages
+  // members leave underneath), with a box to add your own — not the normal message bubble.
+  if (message.board) {
+    return (
+      <BoardCard
+        eventId={message.eventId}
+        title={message.board.title}
+        description={message.board.description}
+        messages={message.board.messages}
+        nameFor={nameFor}
+        accent={accent}
+        onAddMessage={onAddBoardMessage}
+        // Only the board's creator gets the in-chat delete (redacting someone else's needs a
+        // power level a normal member won't have). The Boards menu still lists it broadly.
+        onDelete={message.mine && onDeleteBoard ? () => onDeleteBoard(message.eventId) : undefined}
+      />
+    );
+  }
+
   return (
     <Animated.View
       style={[
@@ -2804,6 +2897,7 @@ export function Bubble({
                     eventId={message.eventId}
                     image={message.image}
                     pendingUri={message.pendingUri}
+                    uploading={message.status === 'sending'}
                   />
                 )
               ) : message.video ? (
@@ -2962,11 +3056,13 @@ function ImageBubble({
   eventId,
   image,
   pendingUri,
+  uploading,
 }: {
   roomId: string;
   eventId: string;
   image: NonNullable<Message['image']>;
   pendingUri?: string;
+  uploading?: boolean;
 }) {
   // Optimistic echo: show the local file directly; otherwise resolve the mxc by eventId.
   const resolved = useMedia(roomId, pendingUri ? null : eventId);
@@ -2997,7 +3093,7 @@ function ImageBubble({
       ) : (
         <ActivityIndicator color={colors.text.tertiary} />
       )}
-      {!!pendingUri && <UploadProgress />}
+      {!!pendingUri && uploading && <UploadProgress />}
     </View>
   );
 }
