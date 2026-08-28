@@ -11,7 +11,7 @@ import {
   View,
 } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
-import { colors, fonts, Icon, radius, readableTextOn, spacing, Text } from '../theme';
+import { colors, elevation, fonts, Icon, radius, readableTextOn, spacing, Text, withAlpha } from '../theme';
 import { BoardCard } from './BoardCard';
 import { BoardWire } from './boards';
 
@@ -214,9 +214,17 @@ export function BoardsModal({
           {loading && boards.length === 0 ? (
             <ActivityIndicator style={styles.loading} color={colors.text.tertiary} />
           ) : boards.length === 0 ? (
-            <Text variant="meta" color={colors.text.tertiary} style={styles.emptyHint}>
-              No boards yet — tap “New board” to start one.
-            </Text>
+            <View style={styles.emptyState}>
+              <View style={[styles.emptyDisc, { backgroundColor: withAlpha(accent, 0.15) }]}>
+                <Icon name="clipboard" size={26} color={accent} />
+              </View>
+              <Text variant="body" color={colors.text.secondary} style={styles.emptyTitle}>
+                No boards yet
+              </Text>
+              <Text variant="meta" color={colors.text.tertiary} style={styles.emptyHint}>
+                Tap “New board” to start one — a place for everyone to leave a message.
+              </Text>
+            </View>
           ) : (
             <ScrollView style={styles.list} keyboardShouldPersistTaps="handled">
               {boards.map((b) => (
@@ -227,6 +235,9 @@ export function BoardsModal({
                   activeOpacity={0.7}
                   testID={`board-row-${b.eventId}`}
                 >
+                  <View style={[styles.rowDisc, { backgroundColor: withAlpha(accent, 0.15) }]}>
+                    <Icon name="clipboard" size={18} color={accent} />
+                  </View>
                   <View style={styles.rowText}>
                     <Text variant="bodyStrong" color={colors.text.primary} numberOfLines={1}>
                       {b.title || 'Board'}
@@ -281,14 +292,16 @@ const styles = StyleSheet.create({
   row: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
     gap: spacing.sm,
     paddingVertical: spacing.md,
     paddingHorizontal: spacing.md,
     borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.bg.divider,
     backgroundColor: colors.bg.secondary,
     marginBottom: spacing.sm,
   },
+  rowDisc: { width: 36, height: 36, borderRadius: radius.md, alignItems: 'center', justifyContent: 'center' },
   rowText: { flex: 1, gap: 2 },
   newBtn: {
     flexDirection: 'row',
@@ -298,7 +311,11 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.md,
     borderRadius: radius.md,
     marginBottom: spacing.md,
+    ...elevation.card,
   },
+  emptyState: { alignItems: 'center', marginVertical: spacing.xl, paddingHorizontal: spacing.lg, gap: spacing.sm },
+  emptyDisc: { width: 56, height: 56, borderRadius: radius.lg, alignItems: 'center', justifyContent: 'center' },
+  emptyTitle: { marginTop: spacing.xs },
   form: { marginBottom: spacing.md, gap: spacing.md },
   input: {
     borderWidth: 1,
@@ -325,5 +342,5 @@ const styles = StyleSheet.create({
   createBtnOff: { opacity: 0.5 },
   list: { marginTop: spacing.xs },
   loading: { marginVertical: spacing.xl },
-  emptyHint: { textAlign: 'center', marginVertical: spacing.xl, paddingHorizontal: spacing.lg },
+  emptyHint: { textAlign: 'center' },
 });

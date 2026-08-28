@@ -5,7 +5,7 @@
 // sender won't re-share, and key requests only ever go to your own devices. This asks the
 // other members to drop that session so their next message re-shares a fresh key (native
 // `requestRekey`; the automatic half fires by itself when a chat opens with undecryptable
-// messages).
+// messages). See internal notes.
 //
 // Kept pure + dependency-injected so the flow is unit-testable without React or native.
 

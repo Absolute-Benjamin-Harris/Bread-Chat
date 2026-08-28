@@ -15,6 +15,7 @@ import { AppStackParamList } from '../app/AppNavigator';
 import { colors, Icon, radius, spacing, Surface, Text } from '../theme';
 import { useApp } from '../app/AppContext';
 import { ScreenHeader } from './ScreenHeader';
+import { deleteAccount as deleteAccountAction } from './deleteAccount';
 import {
   CryptoLog,
   DebugConnection,
@@ -64,7 +65,7 @@ async function pingServer(homeserver: string): Promise<DebugConnection> {
 // snapshot of connection + encryption health that a user can copy and send to us to
 // help classify decryption failures. Metadata only — no message content or tokens.
 export function SettingsScreen({ navigation }: Props) {
-  const { bridge } = useApp();
+  const { bridge, onLogout } = useApp();
   const [loading, setLoading] = useState(false);
   const [report, setReport] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -83,6 +84,35 @@ export function SettingsScreen({ navigation }: Props) {
     setPassword('');
     setPwResult(null);
     setPwBusy(false);
+  };
+
+  // "Delete account" — permanent, password-gated account deactivation on the server.
+  const [showDelete, setShowDelete] = useState(false);
+  const [deletePw, setDeletePw] = useState('');
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const closeDelete = () => {
+    setShowDelete(false);
+    setDeletePw('');
+    setDeleteError(null);
+    setDeleteBusy(false);
+  };
+
+  const deleteAccount = async () => {
+    if (deleteBusy || !deletePw) return;
+    setDeleteBusy(true);
+    setDeleteError(null);
+    try {
+      // Server-side delete, then (only on success) the app's normal sign-out — which
+      // wipes the local session and returns to sign-in, unmounting this screen (so no
+      // need to clear busy on the happy path).
+      await deleteAccountAction(bridge, deletePw, onLogout);
+    } catch (e) {
+      // Wrong password or server error: stay signed in and surface why.
+      setDeleteError(`Couldn't delete your account — check your password.\n${String(e)}`);
+      setDeleteBusy(false);
+    }
   };
 
   const logoutOthers = async () => {
@@ -257,6 +287,33 @@ export function SettingsScreen({ navigation }: Props) {
           capture", have the other person send it, then run diagnostics. "Log out other
           sessions" removes your old devices (keeping this one).
         </Text>
+
+        <Text variant="label" color={colors.text.tertiary} style={[styles.sectionLabel, styles.sectionGap]}>
+          Account
+        </Text>
+        <Surface variant="elevated" style={styles.card}>
+          <TouchableOpacity
+            style={styles.row}
+            onPress={() => {
+              setDeleteError(null);
+              setShowDelete(true);
+            }}
+            activeOpacity={0.7}
+            accessibilityRole="button"
+            accessibilityLabel="Delete account"
+            testID="settings-delete-account"
+          >
+            <Icon name="trash-2" size={20} color={colors.semantic.destructive} />
+            <Text variant="body" color={colors.semantic.destructive} style={styles.rowLabel}>
+              Delete account
+            </Text>
+            <Icon name="chevron-right" size={18} color={colors.text.tertiary} />
+          </TouchableOpacity>
+        </Surface>
+        <Text variant="meta" color={colors.text.tertiary} style={styles.hint}>
+          Permanently deletes your account from the server. This can't be undone — your
+          username can never be used again, and you'll be signed out on this device.
+        </Text>
       </View>
 
       {/* Password-gated device cleanup. Matrix requires re-auth to delete devices. */}
@@ -300,6 +357,62 @@ export function SettingsScreen({ navigation }: Props) {
                 ) : (
                   <Text variant="bodyStrong" color={password ? colors.accent.coral : colors.text.tertiary}>
                     Log out others
+                  </Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </Surface>
+        </View>
+      </Modal>
+
+      {/* Permanent account deletion. Matrix requires re-auth (password) to deactivate. */}
+      <Modal visible={showDelete} animationType="fade" transparent onRequestClose={closeDelete}>
+        <View style={styles.pwBackdrop}>
+          <Surface variant="elevated" style={styles.pwCard}>
+            <Text variant="heading" color={colors.semantic.destructive}>
+              Delete account
+            </Text>
+            <Text variant="meta" color={colors.text.secondary} style={styles.pwHint}>
+              This permanently deletes your account from the server and cannot be undone.
+              Your username can never be reused. Enter your password to confirm.
+            </Text>
+            <TextInput
+              style={styles.pwInput}
+              secureTextEntry
+              autoFocus
+              placeholder="Password"
+              placeholderTextColor={colors.text.tertiary}
+              value={deletePw}
+              onChangeText={setDeletePw}
+              onSubmitEditing={deleteAccount}
+              testID="delete-account-password"
+            />
+            {deleteError ? (
+              <Text variant="meta" color={colors.semantic.error} style={styles.pwResult}>
+                {deleteError}
+              </Text>
+            ) : null}
+            <View style={styles.pwActions}>
+              <TouchableOpacity onPress={closeDelete} accessibilityRole="button" hitSlop={8}>
+                <Text variant="body" color={colors.text.secondary}>
+                  Cancel
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={deleteAccount}
+                disabled={deleteBusy || !deletePw}
+                accessibilityRole="button"
+                hitSlop={8}
+                testID="delete-account-confirm"
+              >
+                {deleteBusy ? (
+                  <ActivityIndicator color={colors.semantic.destructive} />
+                ) : (
+                  <Text
+                    variant="bodyStrong"
+                    color={deletePw ? colors.semantic.destructive : colors.text.tertiary}
+                  >
+                    Delete account
                   </Text>
                 )}
               </TouchableOpacity>

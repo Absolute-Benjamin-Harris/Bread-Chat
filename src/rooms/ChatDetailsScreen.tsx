@@ -281,7 +281,7 @@ export function ChatDetailsScreen({ navigation, route }: Props) {
 
   // Ask the other members to re-share this room's key. Needed when a sender's client has
   // recorded the key as already sent to us but we never got it — nothing in Matrix retries
-  // that on its own. The automatic half runs on chat open;
+  // that on its own (see internal notes). The automatic half runs on chat open;
   // this is the manual nudge for someone staring at a 🔒 placeholder.
   const [rekeying, setRekeying] = useState(false);
   const onRekey = async () => {

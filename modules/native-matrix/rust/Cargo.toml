@@ -22,6 +22,12 @@ uniffi = { version = "0.29", features = ["cli"] }
 # source for the iOS target (no reliance on the system libsqlite3). TLS defaults
 # to rustls (no OpenSSL) — important for a clean iOS cross-compile.
 matrix-sdk = { version = "0.18", features = ["bundled-sqlite"] }
+# NotificationClient: the SDK's purpose-built, cross-process-lock-coordinated single-event
+# notification decryptor. The NSE uses it to drain a just-sent message's megolm room key into
+# the shared crypto store via a limited sliding sync (to-device + e2ee extensions) WITHOUT the
+# Olm-account fork a raw sync_once caused (see decrypt_event). default-features off keeps only
+# what notification_client needs (no timeline/room-list UI machinery pulled into our binary).
+matrix-sdk-ui = { version = "0.18", default-features = false }
 # A global multi-thread tokio runtime drives matrix-sdk's async work; our UniFFI
 # functions stay synchronous and block_on it (avoids the uniffi async/tokio
 # "no reactor" pitfalls; Expo AsyncFunction already runs us off the main thread).

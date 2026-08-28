@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { StyleSheet, TextInput, TouchableOpacity, View } from 'react-native';
-import { colors, fonts, Icon, radius, readableTextOn, spacing, Text, withAlpha } from '../theme';
+import { colors, elevation, fonts, Icon, radius, readableTextOn, spacing, Text, withAlpha } from '../theme';
 import { BoardMessage } from './types';
 
 /**
@@ -40,11 +40,16 @@ export function BoardCard({
     setDraft(''); // optimistic — the message appears when the event syncs back in
   };
 
+  const count = messages.length;
+
   return (
-    <View style={[styles.card, { borderColor: withAlpha(accent, 0.4) }]}>
+    <View style={[styles.card, { borderColor: withAlpha(accent, 0.35) }]}>
       <View style={[styles.header, { backgroundColor: tint }]}>
+        <View style={[styles.disc, { backgroundColor: withAlpha(accent, 0.22) }]}>
+          <Icon name="clipboard" size={20} color={accent} />
+        </View>
         <View style={styles.headerText}>
-          <Text variant="bodyStrong" color={colors.text.primary}>
+          <Text variant="bodyStrong" color={colors.text.primary} numberOfLines={2}>
             {title || 'Board'}
           </Text>
           {!!description.trim() && (
@@ -52,23 +57,35 @@ export function BoardCard({
               {description.trim()}
             </Text>
           )}
+          <Text variant="meta" color={colors.text.tertiary} style={styles.countLine}>
+            {count === 0 ? 'No messages yet' : count === 1 ? '1 message' : `${count} messages`}
+          </Text>
         </View>
         {onDelete && (
-          <TouchableOpacity onPress={onDelete} hitSlop={8} accessibilityLabel="Delete board">
+          <TouchableOpacity onPress={onDelete} hitSlop={8} style={styles.deleteBtn} accessibilityLabel="Delete board">
             <Icon name="trash-2" size={16} color={colors.text.tertiary} />
           </TouchableOpacity>
         )}
       </View>
 
       <View style={styles.messages}>
-        {messages.length === 0 ? (
-          <Text variant="meta" color={colors.text.tertiary} style={styles.empty}>
-            No messages yet — be the first to leave one.
-          </Text>
+        {count === 0 ? (
+          <View style={styles.empty}>
+            <Icon name="edit-3" size={18} color={colors.text.tertiary} />
+            <Text variant="meta" color={colors.text.tertiary} style={styles.emptyText}>
+              Be the first to leave a message.
+            </Text>
+          </View>
         ) : (
           messages.map((m) => (
-            <View key={m.eventId} style={styles.message}>
-              <Text variant="label" color={accent} style={styles.messageAuthor}>
+            <View
+              key={m.eventId}
+              style={[
+                styles.message,
+                m.mine && { backgroundColor: withAlpha(accent, 0.1), borderColor: withAlpha(accent, 0.25) },
+              ]}
+            >
+              <Text variant="label" color={m.mine ? accent : colors.text.secondary} style={styles.messageAuthor}>
                 {m.mine ? 'You' : nameFor(m.sender)}
               </Text>
               <Text variant="body" color={colors.text.primary}>
@@ -112,20 +129,31 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     backgroundColor: colors.bg.secondary,
     marginVertical: spacing.xs,
+    ...elevation.card,
   },
   header: {
     flexDirection: 'row',
     alignItems: 'flex-start',
-    justifyContent: 'space-between',
     gap: spacing.sm,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.md,
   },
-  headerText: { flex: 1, gap: spacing.xs },
+  disc: { width: 40, height: 40, borderRadius: radius.md, alignItems: 'center', justifyContent: 'center' },
+  headerText: { flex: 1, gap: 2 },
   description: { lineHeight: 18 },
+  countLine: { marginTop: spacing.xs },
+  deleteBtn: { padding: spacing.xs },
   messages: { paddingHorizontal: spacing.md, paddingTop: spacing.sm, gap: spacing.sm },
-  empty: { paddingVertical: spacing.sm },
-  message: { gap: spacing.xs },
+  empty: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, paddingVertical: spacing.sm },
+  emptyText: {},
+  message: {
+    gap: 2,
+    padding: spacing.sm,
+    borderRadius: radius.md,
+    borderWidth: 1,
+    borderColor: colors.bg.divider,
+    backgroundColor: colors.bg.elevated,
+  },
   messageAuthor: {},
   composer: {
     flexDirection: 'row',

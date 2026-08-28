@@ -145,6 +145,7 @@ pub fn rpc_call(method: String, params_json: String) -> Result<String, CoreError
             req(&p, "currentPassword", m)?,
             req(&p, "newPassword", m)?,
         ),
+        "deactivateAccount" => crate::native_deactivate_account(req(&p, "password", m)?),
         "getCryptoStatus" => crate::get_crypto_status(),
         "getDebugInfo" => crate::get_debug_info(),
         "deleteOtherDevices" => crate::delete_other_devices(req(&p, "password", m)?),

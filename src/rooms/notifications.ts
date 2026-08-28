@@ -33,6 +33,7 @@ export interface NotifyPayload {
   avatarUrl?: string | null; // sender's (DM) / room's (group) avatar mxc, for the notification icon
   event?: { name: string }; // set when this is a chat-event announcement (an invite)
   board?: { title: string }; // set when this is a board announcement ("X posted a board: <title>")
+  boardPost?: { title: string }; // set when this is a board comment ("X posted on <title>")
 }
 
 /** App foreground state, mirroring react-native's AppStateStatus values we care about. */
@@ -109,6 +110,17 @@ export function notificationContent(p: NotifyPayload): {
     return {
       title,
       body: `${p.senderName} posted a board: ${boardTitle}`,
+      sound: NOTIFICATION_SOUND,
+      data: { roomId: p.roomId, roomName: p.roomName, mentioned: false },
+    };
+  }
+  // A board comment: titled by sender (DM) / group name, bodied "<sender> posted on <board>".
+  if (p.boardPost) {
+    const boardTitle = p.boardPost.title.trim() || 'a board';
+    const title = p.isDm ? p.senderName : p.roomName || p.senderName;
+    return {
+      title,
+      body: `${p.senderName} posted on ${boardTitle}`,
       sound: NOTIFICATION_SOUND,
       data: { roomId: p.roomId, roomName: p.roomName, mentioned: false },
     };

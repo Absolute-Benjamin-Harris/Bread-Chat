@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
-import { colors, Icon, radius, spacing, Text, withAlpha } from '../theme';
+import { colors, elevation, Icon, radius, spacing, Text, withAlpha } from '../theme';
 import { MatrixBridge } from '../bridge/MatrixBridge';
 import { UserAvatar } from '../profile/UserAvatar';
 import { Reaction } from './types';
@@ -19,6 +19,48 @@ export function formatEventDate(startsAt: number): string {
   } catch {
     return new Date(startsAt).toString();
   }
+}
+
+/** Icons + accent dot colour per RSVP choice, so the buttons + tallies read at a glance. */
+const RSVP_META = {
+  going: { icon: 'check', color: colors.semantic.success },
+  declined: { icon: 'x', color: colors.semantic.error },
+} as const;
+
+/** Up to this many avatars in a stack; the rest collapse into a "+N" chip. */
+const AVATAR_MAX = 6;
+
+/** A tight, overlapping stack of member avatars (with a "+N" overflow chip). */
+function AvatarStack({
+  ids,
+  nameFor,
+  avatarFor,
+  bridge,
+}: {
+  ids: string[];
+  nameFor: (id: string) => string;
+  avatarFor?: (id: string) => string | null;
+  bridge?: MatrixBridge;
+}) {
+  if (!bridge) return null;
+  const shown = ids.slice(0, AVATAR_MAX);
+  const extra = ids.length - shown.length;
+  return (
+    <View style={styles.avatarRow}>
+      {shown.map((id, i) => (
+        <View key={id} style={[styles.avatarRing, i > 0 && styles.avatarOverlap]}>
+          <UserAvatar bridge={bridge} userId={id} name={nameFor(id)} avatarUrl={avatarFor?.(id)} size={28} />
+        </View>
+      ))}
+      {extra > 0 && (
+        <View style={[styles.avatarRing, styles.avatarOverlap, styles.avatarMore]}>
+          <Text variant="meta" color={colors.text.secondary}>
+            +{extra}
+          </Text>
+        </View>
+      )}
+    </View>
+  );
 }
 
 /**
@@ -82,38 +124,54 @@ export function EventCard({
     onRsvp(eventId, rsvpToggleKeys(current ? [current] : [], r));
   };
 
-  const rows: { label: string; ids: string[]; avatars: boolean }[] = [
-    { label: 'Going', ids: summary.going, avatars: true },
-    { label: "Can't go", ids: summary.declined, avatars: true },
-    { label: 'No response', ids: summary.pending, avatars: false },
+  const rows: { key: RsvpResponse | 'pending'; label: string; ids: string[]; avatars: boolean }[] = [
+    { key: 'going', label: 'Going', ids: summary.going, avatars: true },
+    { key: 'declined', label: "Can't go", ids: summary.declined, avatars: true },
+    { key: 'pending', label: 'No response', ids: summary.pending, avatars: false },
   ];
+  const hasSummary = rows.some((r) => r.ids.length > 0);
+
+  const dotColor = (key: RsvpResponse | 'pending') =>
+    key === 'pending' ? colors.text.tertiary : RSVP_META[key].color;
 
   return (
-    <View style={[styles.card, compact && styles.cardCompact, { borderColor: withAlpha(accent, 0.4) }]}>
+    <View style={[styles.card, compact && styles.cardCompact, { borderColor: withAlpha(accent, 0.35) }]}>
       <View style={styles.header}>
-        <Icon name="calendar" size={16} color={accent} />
-        <Text variant="body" style={styles.name} numberOfLines={2}>
-          {name || 'Event'}
-        </Text>
+        <View style={[styles.disc, { backgroundColor: withAlpha(accent, 0.15) }]}>
+          <Icon name="calendar" size={20} color={accent} />
+        </View>
+        <View style={styles.headerText}>
+          <Text variant="bodyStrong" style={styles.name} numberOfLines={2}>
+            {name || 'Event'}
+          </Text>
+          <View style={styles.whenRow}>
+            <Text variant="meta" color={past ? colors.text.tertiary : accent}>
+              {formatEventDate(startsAt)}
+            </Text>
+            {past && (
+              <View style={styles.pastPill}>
+                <Text variant="meta" color={colors.text.tertiary}>
+                  Past
+                </Text>
+              </View>
+            )}
+          </View>
+        </View>
         {(onEdit || onDelete) && (
           <View style={styles.headerActions}>
             {onEdit && (
               <Pressable onPress={onEdit} hitSlop={10} style={styles.iconBtn} accessibilityLabel="Edit event">
-                <Icon name="edit-2" size={19} color={colors.text.secondary} />
+                <Icon name="edit-2" size={18} color={colors.text.secondary} />
               </Pressable>
             )}
             {onDelete && (
               <Pressable onPress={onDelete} hitSlop={10} style={styles.iconBtn} accessibilityLabel="Delete event">
-                <Icon name="trash-2" size={19} color={colors.semantic.error} />
+                <Icon name="trash-2" size={18} color={colors.semantic.error} />
               </Pressable>
             )}
           </View>
         )}
       </View>
-      <Text variant="meta" color={past ? colors.text.tertiary : colors.text.secondary} style={styles.when}>
-        {formatEventDate(startsAt)}
-        {past ? ' · past' : ''}
-      </Text>
 
       {onRsvp && (
         <View style={styles.rsvpRow}>
@@ -125,12 +183,19 @@ export function EventCard({
                 onPress={() => pick(key)}
                 style={[
                   styles.rsvpBtn,
-                  selected ? { backgroundColor: accent, borderColor: accent } : { borderColor: colors.bg.divider },
+                  selected
+                    ? { backgroundColor: accent, borderColor: accent }
+                    : { backgroundColor: colors.bg.elevated, borderColor: colors.bg.divider },
                 ]}
                 accessibilityRole="button"
                 accessibilityState={{ selected }}
               >
-                <Text variant="meta" color={selected ? colors.text.onAccent : colors.text.secondary}>
+                <Icon
+                  name={RSVP_META[key].icon}
+                  size={15}
+                  color={selected ? colors.text.onAccent : colors.text.secondary}
+                />
+                <Text variant="label" color={selected ? colors.text.onAccent : colors.text.secondary}>
                   {label}
                 </Text>
               </Pressable>
@@ -139,35 +204,32 @@ export function EventCard({
         </View>
       )}
 
-      <View style={styles.summary}>
-        {rows.map(({ label, ids, avatars }) =>
-          ids.length === 0 ? null : (
-            <View key={label} style={styles.summaryBlock}>
-              <Text variant="meta" color={colors.text.secondary}>
-                {label} · {ids.length}
-              </Text>
-              {avatars && bridge ? (
-                <View style={styles.avatarRow}>
-                  {ids.map((id) => (
-                    <UserAvatar
-                      key={id}
-                      bridge={bridge}
-                      userId={id}
-                      name={nameFor(id)}
-                      avatarUrl={avatarFor?.(id)}
-                      size={30}
-                    />
-                  ))}
+      {hasSummary && (
+        <View style={styles.summary}>
+          {rows.map(({ key, label, ids, avatars }) =>
+            ids.length === 0 ? null : (
+              <View key={key} style={styles.summaryBlock}>
+                <View style={styles.summaryHead}>
+                  <View style={[styles.dot, { backgroundColor: dotColor(key) }]} />
+                  <Text variant="label" color={colors.text.secondary}>
+                    {label}
+                  </Text>
+                  <Text variant="meta" color={colors.text.tertiary}>
+                    {ids.length}
+                  </Text>
                 </View>
-              ) : (
-                <Text variant="meta" color={colors.text.tertiary} style={styles.names}>
-                  {ids.map(nameFor).join(', ')}
-                </Text>
-              )}
-            </View>
-          ),
-        )}
-      </View>
+                {avatars && bridge ? (
+                  <AvatarStack ids={ids} nameFor={nameFor} avatarFor={avatarFor} bridge={bridge} />
+                ) : (
+                  <Text variant="meta" color={colors.text.tertiary} style={styles.names}>
+                    {ids.map(nameFor).join(', ')}
+                  </Text>
+                )}
+              </View>
+            ),
+          )}
+        </View>
+      )}
     </View>
   );
 }
@@ -175,29 +237,57 @@ export function EventCard({
 const styles = StyleSheet.create({
   card: {
     borderWidth: 1,
-    borderRadius: radius.md,
+    borderRadius: radius.lg,
     padding: spacing.md,
     marginVertical: spacing.xs,
     backgroundColor: colors.bg.secondary,
     alignSelf: 'stretch',
+    ...elevation.card,
   },
   cardCompact: { marginVertical: 0 },
-  header: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
-  name: { flex: 1, fontWeight: '600' },
+  header: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
+  disc: { width: 40, height: 40, borderRadius: radius.md, alignItems: 'center', justifyContent: 'center' },
+  headerText: { flex: 1, gap: 2 },
+  name: {},
+  whenRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
+  pastPill: {
+    paddingHorizontal: spacing.xs,
+    paddingVertical: 1,
+    borderRadius: radius.pill,
+    backgroundColor: colors.bg.elevated,
+  },
   // Edit/delete: real spacing + padded tap targets so adjacent hit areas don't overlap.
-  headerActions: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },
+  headerActions: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
   iconBtn: { padding: spacing.xs },
-  when: { marginTop: spacing.xs },
-  rsvpRow: { flexDirection: 'row', gap: spacing.xs, marginTop: spacing.md },
+  rsvpRow: { flexDirection: 'row', gap: spacing.sm, marginTop: spacing.md },
   rsvpBtn: {
     flex: 1,
+    flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.xs,
     paddingVertical: spacing.sm,
-    borderRadius: radius.sm,
+    borderRadius: radius.pill,
     borderWidth: 1,
   },
   summary: { marginTop: spacing.md, gap: spacing.md },
-  summaryBlock: { gap: spacing.xs },
-  avatarRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs },
+  summaryBlock: { gap: spacing.sm },
+  summaryHead: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
+  dot: { width: 8, height: 8, borderRadius: radius.pill },
+  avatarRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center' },
+  avatarRing: {
+    borderRadius: radius.pill,
+    borderWidth: 2,
+    borderColor: colors.bg.secondary,
+  },
+  avatarOverlap: { marginLeft: -8 },
+  avatarMore: {
+    width: 28,
+    height: 28,
+    borderRadius: radius.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.bg.elevated,
+  },
   names: { lineHeight: 18 },
 });

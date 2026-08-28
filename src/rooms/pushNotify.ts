@@ -45,6 +45,8 @@ export interface DecryptResult {
   eventName?: string;
   isBoard?: boolean; // a board announcement → "<sender> posted a board: <title>"
   boardTitle?: string;
+  isBoardPost?: boolean; // a board comment → "<sender> posted on <title>"
+  boardPostTitle?: string;
   // Why the core couldn't decrypt (set only when `decrypted` is false) — recorded in the
   // push diagnostics trail so a generic notification's cause is visible.
   reason?: string;
@@ -95,6 +97,13 @@ export function notificationFromDecryptResult(res: DecryptResult): PushNotificat
     const roomName = res.roomName?.trim();
     const title = !res.isDm && roomName ? roomName : name;
     return { title, body: `${name} posted a board: ${boardTitle}`, mentioned: false, ...base };
+  }
+  // A board comment: titled by group name (group) / sender (DM), bodied "<sender> posted on…".
+  if (res.isBoardPost) {
+    const boardTitle = (res.boardPostTitle ?? '').trim() || 'a board';
+    const roomName = res.roomName?.trim();
+    const title = !res.isDm && roomName ? roomName : name;
+    return { title, body: `${name} posted on ${boardTitle}`, mentioned: false, ...base };
   }
   if (!body) {
     return { title: 'Bread Chat', body: 'New message', mentioned: false, ...base };

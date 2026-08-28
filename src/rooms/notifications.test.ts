@@ -177,6 +177,22 @@ describe('notificationContent', () => {
     );
   });
 
+  it('titles a board comment by the group and bodies it "<sender> posted on <title>"', () => {
+    const c = notificationContent({ ...payload, boardPost: { title: 'Travis’s Birthday' } });
+    expect(c.title).toBe('Family'); // group → room name
+    expect(c.body).toBe('Sam posted on Travis’s Birthday');
+    expect(c.sound).toBe(NOTIFICATION_SOUND);
+  });
+
+  it('titles a board comment in a DM by the sender, and falls back on an empty title', () => {
+    expect(
+      notificationContent({ ...payload, isDm: true, roomName: 'Sam', boardPost: { title: 'Trip' } }),
+    ).toMatchObject({ title: 'Sam', body: 'Sam posted on Trip' });
+    expect(notificationContent({ ...payload, boardPost: { title: '  ' } }).body).toBe(
+      'Sam posted on a board',
+    );
+  });
+
   it('titles a DM mention with just the sender', () => {
     const c = notificationContent({ ...payload, isDm: true, roomName: 'Sam', mentioned: true });
     expect(c.title).toBe('Sam mentioned you');

@@ -110,6 +110,19 @@ describe('notificationFromDecryptResult', () => {
     ).toBe('Sam posted a board: a board');
   });
 
+  it('a board comment is titled by group/sender and bodied "<sender> posted on <title>"', () => {
+    expect(
+      notificationFromDecryptResult({ decrypted: true, isDm: false, roomName: 'Team', senderName: 'Sam', isBoardPost: true, boardPostTitle: 'Travis’s Birthday', body: 'Travis’s Birthday' }),
+    ).toMatchObject({ title: 'Team', body: 'Sam posted on Travis’s Birthday' });
+    expect(
+      notificationFromDecryptResult({ decrypted: true, isDm: true, senderName: 'Sam', isBoardPost: true, boardPostTitle: 'Trip', body: 'Trip' }),
+    ).toMatchObject({ title: 'Sam', body: 'Sam posted on Trip' });
+    // No title → falls back gracefully (doesn't become "New message").
+    expect(
+      notificationFromDecryptResult({ decrypted: true, isDm: true, senderName: 'Sam', isBoardPost: true, boardPostTitle: '', body: '' }).body,
+    ).toBe('Sam posted on a board');
+  });
+
   it('a mention keeps its "X mentioned you" title and mentioned flag', () => {
     expect(
       notificationFromDecryptResult({ decrypted: true, isDm: false, roomName: 'Team', senderName: 'Sam', body: 'yo', mentioned: true }),

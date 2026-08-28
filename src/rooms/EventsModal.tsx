@@ -13,7 +13,7 @@ import {
 } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import DateTimePicker from '@react-native-community/datetimepicker';
-import { colors, fonts, Icon, radius, readableTextOn, spacing, Text } from '../theme';
+import { colors, elevation, fonts, Icon, radius, readableTextOn, spacing, Text, withAlpha } from '../theme';
 import { MatrixBridge } from '../bridge/MatrixBridge';
 import { EventCard, formatEventDate } from './EventCard';
 import { EventWire, reactionsFromRsvps, rsvpKey } from './events';
@@ -248,9 +248,17 @@ export function EventsModal({
           {loading && events.length === 0 ? (
             <ActivityIndicator style={styles.loading} color={colors.text.tertiary} />
           ) : events.length === 0 ? (
-            <Text variant="meta" color={colors.text.tertiary} style={styles.emptyHint}>
-              No events yet — tap “New event” to plan something.
-            </Text>
+            <View style={styles.emptyState}>
+              <View style={[styles.emptyDisc, { backgroundColor: withAlpha(accent, 0.15) }]}>
+                <Icon name="calendar" size={26} color={accent} />
+              </View>
+              <Text variant="body" color={colors.text.secondary} style={styles.emptyTitle}>
+                No events yet
+              </Text>
+              <Text variant="meta" color={colors.text.tertiary} style={styles.emptyHint}>
+                Tap “New event” to plan something and let everyone RSVP.
+              </Text>
+            </View>
           ) : (
             <ScrollView style={styles.list} keyboardShouldPersistTaps="handled">
               {events.map((e) => (
@@ -313,6 +321,7 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.md,
     borderRadius: radius.md,
     marginBottom: spacing.md,
+    ...elevation.card,
   },
   form: { marginBottom: spacing.md, gap: spacing.md },
   input: {
@@ -351,5 +360,8 @@ const styles = StyleSheet.create({
   createBtnOff: { opacity: 0.5 },
   list: { marginTop: spacing.xs },
   loading: { marginVertical: spacing.xl },
-  emptyHint: { textAlign: 'center', marginVertical: spacing.xl, paddingHorizontal: spacing.lg },
+  emptyState: { alignItems: 'center', marginVertical: spacing.xl, paddingHorizontal: spacing.lg, gap: spacing.sm },
+  emptyDisc: { width: 56, height: 56, borderRadius: radius.lg, alignItems: 'center', justifyContent: 'center' },
+  emptyTitle: { marginTop: spacing.xs },
+  emptyHint: { textAlign: 'center' },
 });

@@ -149,6 +149,8 @@ class NotificationService: UNNotificationServiceExtension {
         let eventName = (obj["eventName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? body
         let isBoard = (obj["isBoard"] as? Bool) == true
         let boardTitle = (obj["boardTitle"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "a board"
+        let isBoardPost = (obj["isBoardPost"] as? Bool) == true
+        let boardPostTitle = (obj["boardPostTitle"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "a board"
         if isEvent {
           // "<name> invited you to <event>" — group titled by chat name, DM by the sender.
           let inviteBody = "\(name) invited you to \(eventName)"
@@ -177,6 +179,22 @@ class NotificationService: UNNotificationServiceExtension {
           } else {
             finish(
               title: name, body: boardBody,
+              avatarPath: avatarPath, senderId: senderId, senderName: name,
+              isDm: true, roomName: nil, roomId: roomId
+            )
+          }
+        } else if isBoardPost {
+          // "<name> posted on <board>" — group titled by chat name, DM by the sender.
+          let postBody = "\(name) posted on \(boardPostTitle)"
+          if !isDm, let roomName {
+            finish(
+              title: roomName, body: postBody,
+              avatarPath: avatarPath, senderId: senderId, senderName: name,
+              isDm: false, roomName: roomName, roomId: roomId
+            )
+          } else {
+            finish(
+              title: name, body: postBody,
               avatarPath: avatarPath, senderId: senderId, senderName: name,
               isDm: true, roomName: nil, roomId: roomId
             )

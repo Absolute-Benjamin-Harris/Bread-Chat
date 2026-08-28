@@ -133,7 +133,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 // ---------------------------------------------------------------------------
 // Crypto log: an in-memory ring of matrix-sdk tracing lines, surfaced through the
 // getCryptoLog RPC into the Diagnostics report. This is the discriminator the UTD
-// investigation lacked: a room key that was DELIVERED but
+// investigation lacked (internal notes): a room key that was DELIVERED but
 // failed olm decryption (poisoned one-time key / wedged session — client side) logs
 // loudly in matrix-sdk-crypto, while a key that NEVER ARRIVED logs nothing. Metadata
 // only — event/session/device ids, no message content, no tokens — matching the
@@ -235,7 +235,7 @@ const TO_DEVICE_TARGET: &str = "bread_chat::todevice";
 /// delivered as a to-device event, so this line existing (or not) at the moment a
 /// message was sent is the difference between "the homeserver never delivered the
 /// key" and "it arrived and we failed to decrypt it" — a distinction no amount of
-/// server-side or receiver-health inspection could settle.
+/// server-side or receiver-health inspection could settle (internal notes).
 ///
 /// Privacy: ids and types only. The `session_key` inside an `m.room_key` is the
 /// actual secret — it is never read here, never logged, and must stay that way.
@@ -292,8 +292,8 @@ fn log_to_device(events: &[matrix_sdk::deserialized_responses::ProcessedToDevice
 // ---------------------------------------------------------------------------
 // Rekey protocol (app-level room-key recovery).
 //
-// The confirmed cause of permanent `missing_megolm_session`
-// (2026-08-16): a SENDER's outbound megolm session is recorded as `Shared` with a
+// The confirmed cause of permanent `missing_megolm_session` (internal notes,
+// 2026-08-16): a SENDER's outbound megolm session is recorded as `Shared` with a
 // receiver's device that never actually got the key. Nothing in Matrix retries — the
 // sender sees the session as shared, and matrix-rust-sdk only ever sends
 // `m.room_key_request` to your OWN devices (`request_recipient = self.user_id()`), so a
@@ -789,6 +789,23 @@ async fn display_name_for(room: &matrix_sdk::Room, mxid: &str) -> String {
     localpart(mxid)
 }
 
+/// Resolve a board's title from its announcement event id, for "X posted on <title>"
+/// notifications on a board comment (`app.breadchat.board_message` carries only the board's
+/// event id, not its title). Best-effort: fetches + decrypts the `BOARD_TYPE` event from the
+/// store; `None` if it can't be found/decrypted, so the caller falls back to a generic name.
+async fn board_title_for(room: &matrix_sdk::Room, board_id: &str) -> Option<String> {
+    if board_id.is_empty() {
+        return None;
+    }
+    let eid = matrix_sdk::ruma::EventId::parse(board_id).ok()?;
+    let ev = room.event(&eid, None).await.ok()?;
+    let v: serde_json::Value = serde_json::from_str(ev.raw().json().get()).ok()?;
+    if v.get("type").and_then(|t| t.as_str()) != Some(BOARD_TYPE) {
+        return None;
+    }
+    v.pointer("/content/title").and_then(|t| t.as_str()).map(str::to_owned)
+}
+
 /// Emit a `notify` event (NotifyPayload shape) for one incoming, decrypted message
 /// event — the RN side turns it into a rich local notification. Mirrors the webhost's
 /// 'notify' emit so useMessageNotifications is unchanged. Skips my own messages, edits,
@@ -802,11 +819,12 @@ async fn emit_notify_for(
 ) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { return };
     let ty = v.get("type").and_then(|t| t.as_str());
-    // A message, a chat-event announcement (notified as "X invited you to <event>"), or a board
-    // announcement (notified as "X posted a board: <title>"). Board MESSAGES don't notify.
+    // A message, a chat-event announcement (notified as "X invited you to <event>"), a board
+    // announcement ("X posted a board: <title>"), or a board comment ("X posted on <title>").
     let is_event = ty == Some(EVENT_TYPE);
     let is_board = ty == Some(BOARD_TYPE);
-    if ty != Some("m.room.message") && !is_event && !is_board {
+    let is_board_post = ty == Some(BOARD_MESSAGE_TYPE);
+    if ty != Some("m.room.message") && !is_event && !is_board && !is_board_post {
         return;
     }
     if v.pointer("/unsigned/redacted_because").is_some() {
@@ -869,6 +887,13 @@ async fn emit_notify_for(
     if is_board {
         let title = v.pointer("/content/title").and_then(|t| t.as_str()).unwrap_or("");
         payload["board"] = serde_json::json!({ "title": title });
+        payload["body"] = serde_json::json!(title);
+    }
+    // Board comment: resolve the board's title so RN bodies it "<sender> posted on <title>".
+    if is_board_post {
+        let board_id = v.pointer("/content/boardId").and_then(|b| b.as_str()).unwrap_or("");
+        let title = board_title_for(room, board_id).await.unwrap_or_default();
+        payload["boardPost"] = serde_json::json!({ "title": title });
         payload["body"] = serde_json::json!(title);
     }
     emit_event("notify", &payload.to_string());
@@ -1580,8 +1605,8 @@ pub fn resume_session(
 /// to-device room keys and mutates the pickled Olm account (one-time-key generation/
 /// consumption) OUTSIDE the cross-process store lock — matrix-sdk only takes that lock on
 /// the send path, never around sync processing — so a sync racing the app's own sync loop
-/// forks the account and corrupts one-time keys (the `missing_megolm_session` bug).
-/// Sending needs none of it: encrypting uses OUR outbound session,
+/// forks the account and corrupts one-time keys (the `missing_megolm_session` bug; see
+/// internal notes). Sending needs none of it: encrypting uses OUR outbound session,
 /// and `preshare_room_key` (inside `room.send`) claims keys + shares under the proper lock.
 /// The only trade-off: a room created after the app last synced isn't in the store yet, so
 /// sharing into it fails — rare, and vastly better than corrupting the crypto store.
@@ -1726,6 +1751,39 @@ pub fn native_change_password(
     })
 }
 
+/// Permanently deactivate (delete) this account on the server (UIA: authorise with the
+/// account password). This is irreversible — the homeserver locks the user id forever and
+/// invalidates every device/token. Mirrors `native_change_password`'s UIA dance: the first
+/// request is unauthenticated, the server answers with a challenge, and we resubmit with
+/// the password. Data erasure (`erase`) is left false: standard deactivation is supported
+/// by every homeserver, whereas server-side content erasure is optional (MSC) and would
+/// make deactivation fail where it isn't. The caller wipes the LOCAL store afterwards
+/// (via `logout`); this only touches the server side.
+#[uniffi::export]
+pub fn native_deactivate_account(password: String) -> Result<String, CoreError> {
+    let client = client_slot().lock().unwrap().clone().ok_or_else(|| fail("no session"))?;
+    runtime().block_on(async move {
+        use matrix_sdk::ruma::api::client::account::deactivate;
+        use matrix_sdk::ruma::api::client::uiaa::{AuthData, Password, UserIdentifier};
+        let user_id = client.user_id().ok_or_else(|| fail("no user"))?.to_owned();
+        let make_req = |auth: Option<AuthData>| {
+            let mut r = deactivate::v3::Request::new();
+            r.auth = auth;
+            r
+        };
+        match client.send(make_req(None)).await.map_err(matrix_sdk::Error::from) {
+            Ok(_) => Ok(r#"{"ok":true}"#.to_string()),
+            Err(e) => {
+                let uiaa = e.as_uiaa_response().ok_or_else(|| fail(e.to_string()))?;
+                let mut pw = Password::new(UserIdentifier::from(user_id), password);
+                pw.session = uiaa.session.clone();
+                client.send(make_req(Some(AuthData::Password(pw)))).await.map_err(fail)?;
+                Ok(r#"{"ok":true}"#.to_string())
+            }
+        }
+    })
+}
+
 /// Unlock Secret Storage on the LIVE client with the PIN (imports cross-signing +
 /// backup key so history decrypts). Emits `crypto-changed`.
 #[uniffi::export]
@@ -1763,7 +1821,7 @@ pub fn bootstrap_with_pin(pin: String, password: String) -> Result<String, CoreE
         // it (new_from_passphrase hardcodes it; from_bytes/create_event_content are
         // pub(crate)). We accept the SDK default (also what Element X ships) rather than fork
         // the SDK or hand-roll the KDF — the real mitigation for a low-entropy PIN is the
-        // closed-group, self-hosted threat model (see src/crypto/CRYPTO.md), not the
+        // closed-group, self-hosted threat model (see CRYPTO.md / the security notes), not the
         // iteration count. The READ path (unlock_live → recover) reads the iteration count from
         // account data, so pre-migration 800k backups still unlock unchanged.
         client.encryption().recovery().enable().with_passphrase(&pin).await.map_err(fail)?;
@@ -5100,6 +5158,9 @@ pub fn decrypt_event(
             room::MessagesOptions,
             ruma::{EventId, RoomId},
         };
+        use matrix_sdk_ui::notification_client::{
+            NotificationClient, NotificationProcessSetup, NotificationStatus, RawNotificationEvent,
+        };
 
         // Resolve a client against the SAME store the live app session writes to, so the
         // room keys the app synced are visible here (build_restored_client's
@@ -5118,19 +5179,21 @@ pub fn decrypt_event(
         let client =
             ext_client(&base_url, &user_id, &device_id, &access_token, None, &store_path).await?;
 
-        // Deliberately NO sync here — not even `sync_once(timeout: 0)`. The NSE runs on
-        // EVERY push, so a sync in this process raced the app's long-poll loop: matrix-sdk
-        // only takes the cross-process store lock on the send path, never around sync
+        // Deliberately NO raw `sync_once` here. The NSE runs on EVERY push, so a full sync
+        // in this process raced the app's long-poll loop: matrix-sdk only takes the
+        // cross-process store lock on the send path, never around a classic-sync's
         // processing, so both processes mutated the pickled Olm account (one-time-key
         // generation/consumption) concurrently, last-writer-wins. That erased the private
         // halves of already-uploaded one-time keys — peers who claimed a poisoned key
         // could never deliver room keys to this device again (the directional, per-pair
-        // `missing_megolm_session` bug). It also stole
-        // to-device room keys onto a sync-token chain the app never replays (the server
-        // deletes them on ack). Decrypt strictly from keys the app already persisted; if
-        // the key isn't there yet the caller falls back to a generic "New message" —
-        // only the first message of a not-yet-synced megolm session degrades, and the
-        // message itself decrypts in-app once the app's own sync drains the key.
+        // `missing_megolm_session` bug; see internal notes).
+        //
+        // But dropping the sync entirely meant a just-sent message's freshly-shared megolm
+        // key was never fetched, so a killed app fell back to the generic "New message" for
+        // any event whose key it hadn't already synced. The fix (below, after we resolve the
+        // room) is the SDK's NotificationClient: a limited sliding sync that drains ONLY this
+        // event + its to-device keys UNDER the same `cross_process_lock` — coordinated with
+        // the app, so no Olm-account fork. We then decrypt from the store as before.
 
         // Resolve the room from persisted state.
         let room = if room_id.trim().is_empty() {
@@ -5144,29 +5207,71 @@ pub fn decrypt_event(
             client.get_room(&rid).ok_or_else(|| fail("room not found in store"))?
         };
 
-        // Fetch the target event (explicit id, else latest message) and decrypt
-        // using keys already in the store.
-        let ev = if event_id.trim().is_empty() {
-            let mut opts = MessagesOptions::backward();
-            opts.limit = 20u32.into();
-            let msgs = room.messages(opts).await.map_err(fail)?;
-            msgs.chunk
-                .into_iter()
-                .find(|e| {
-                    serde_json::from_str::<serde_json::Value>(e.raw().json().get())
-                        .ok()
-                        .and_then(|v| v.get("type").and_then(|t| t.as_str().map(str::to_owned)))
-                        .as_deref()
-                        == Some("m.room.message")
-                })
-                .ok_or_else(|| fail("no m.room.message in recent history"))?
+        // Drain this event's room key using the SDK's NotificationClient (a limited sliding
+        // sync over the to-device + e2ee extensions), coordinated by the shared
+        // `cross_process_lock`, so the app + NSE never fork the Olm account. Its decrypted
+        // output is used directly when available; the drained key also lands in the shared
+        // crypto store, so the local decrypt below succeeds too. Best-effort: any failure
+        // (e.g. a server without simplified sliding sync) falls back to store-only decrypt.
+        //
+        // Gated to a fresh, separate-process client. When we reused the live app client
+        // (`client_slot` populated — Android, app alive), its own sync loop already drains
+        // keys and a second sync in-process would reintroduce the concurrency we avoid.
+        let reused_live = client_slot().lock().unwrap().is_some();
+        let nc_json: Option<String> = if !reused_live && !event_id.trim().is_empty() {
+            match EventId::parse(&event_id) {
+                Ok(eid) => match NotificationClient::new(
+                    client.clone(),
+                    NotificationProcessSetup::MultipleProcesses,
+                )
+                .await
+                {
+                    Ok(nc) => match nc.get_notification(room.room_id(), &eid).await {
+                        // The SDK decrypted it: use its output directly.
+                        Ok(NotificationStatus::Event(item)) => match item.raw_event {
+                            RawNotificationEvent::Timeline(raw) => Some(raw.json().get().to_owned()),
+                            RawNotificationEvent::Invite(_) => None,
+                        },
+                        // Filtered/redacted/not-found/error: fall through to a local decrypt
+                        // below — the key may have landed in the store regardless.
+                        _ => None,
+                    },
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            }
         } else {
-            let eid = EventId::parse(&event_id).map_err(fail)?;
-            room.event(&eid, None).await.map_err(fail)?
+            None
         };
 
-        let was_encrypted = ev.encryption_info().is_some();
-        let v: serde_json::Value = serde_json::from_str(ev.raw().json().get()).map_err(fail)?;
+        // Resolve the event JSON: prefer the NotificationClient's decrypted output, else
+        // fetch + decrypt locally from the shared store (the key may have just been drained).
+        let (was_encrypted, v): (bool, serde_json::Value) = if let Some(js) = nc_json {
+            (true, serde_json::from_str(&js).map_err(fail)?)
+        } else {
+            let ev = if event_id.trim().is_empty() {
+                let mut opts = MessagesOptions::backward();
+                opts.limit = 20u32.into();
+                let msgs = room.messages(opts).await.map_err(fail)?;
+                msgs.chunk
+                    .into_iter()
+                    .find(|e| {
+                        serde_json::from_str::<serde_json::Value>(e.raw().json().get())
+                            .ok()
+                            .and_then(|v| v.get("type").and_then(|t| t.as_str().map(str::to_owned)))
+                            .as_deref()
+                            == Some("m.room.message")
+                    })
+                    .ok_or_else(|| fail("no m.room.message in recent history"))?
+            } else {
+                let eid = EventId::parse(&event_id).map_err(fail)?;
+                room.event(&eid, None).await.map_err(fail)?
+            };
+            (
+                ev.encryption_info().is_some(),
+                serde_json::from_str(ev.raw().json().get()).map_err(fail)?,
+            )
+        };
         let body = v.pointer("/content/body").and_then(|b| b.as_str());
         let msgtype = v.pointer("/content/msgtype").and_then(|m| m.as_str());
         let is_message = v.get("type").and_then(|t| t.as_str()) == Some("m.room.message");
@@ -5193,12 +5298,22 @@ pub fn decrypt_event(
         } else {
             ""
         };
+        // A board comment (encrypted → arrives here decrypted): notify with "… posted on
+        // <board title>", resolving the title from the referenced board announcement.
+        let is_board_post =
+            v.get("type").and_then(|t| t.as_str()) == Some(BOARD_MESSAGE_TYPE) && !is_replace;
+        let board_post_title = if is_board_post {
+            let board_id = v.pointer("/content/boardId").and_then(|b| b.as_str()).unwrap_or("");
+            board_title_for(&room, board_id).await.unwrap_or_default()
+        } else {
+            String::new()
+        };
         // A message counts as decrypted when its plaintext type is m.room.message — a failed
         // decrypt stays m.room.encrypted, so `is_message` alone is the signal. The old extra
         // `body.is_some()` gate misfired on media: in this SDK m.image/video/audio/file carry
         // their name in `filename`, not `body`, so a caption-less photo/gif/video/file had no
         // `body` and fell back to the generic "New message".
-        let decrypted = is_message || is_meteor || is_event || is_board;
+        let decrypted = is_message || is_meteor || is_event || is_board || is_board_post;
 
         // Summarise media as an emoji preview + resolve a friendly sender name (nickname
         // → display name → localpart), so the NSE notification never shows a raw MXID.
@@ -5209,6 +5324,8 @@ pub fn decrypt_event(
             event_name.to_owned()
         } else if is_board {
             board_title.to_owned()
+        } else if is_board_post {
+            board_post_title.clone()
         } else {
             match msgtype {
                 // Distinguish an animated GIF from a photo, matching the in-app preview.
@@ -5290,6 +5407,8 @@ pub fn decrypt_event(
             "eventName": event_name,
             "isBoard": is_board,
             "boardTitle": board_title,
+            "isBoardPost": is_board_post,
+            "boardPostTitle": board_post_title,
             "avatarPath": avatar_path,
             "body": preview,
             "reason": if decrypted {
